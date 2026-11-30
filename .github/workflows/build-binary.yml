@@ -20,6 +20,32 @@ jobs:
       with:
         fetch-depth: 0
 
+    - name: Install ATL/MFC for VS2019 toolset
+      shell: cmd
+      run: |
+        REM Install the ATL and MFC libraries for the VS2019 (v142) toolset
+        echo "Installing ATL/MFC library for VS2019 toolset"
+        set "VS_INSTALLER=C:\Program Files (x86)\Microsoft Visual Studio\Installer\vs_installer.exe"
+        set "VS_INSTALL_PATH=C:\Program Files\Microsoft Visual Studio\2022\Enterprise"
+        "%VS_INSTALLER%" modify --installPath "%VS_INSTALL_PATH%" ^
+          --add Microsoft.VisualStudio.Component.VC.14.29.16.11.x86.x64 ^
+          --add Microsoft.VisualStudio.Component.VC.14.29.16.11.ATL ^
+          --add Microsoft.VisualStudio.Component.VC.14.29.16.11.MFC ^
+          --add Microsoft.VisualStudio.Component.VC.14.29.16.11.CLI.Support ^
+          --quiet --norestart
+        REM vs_installer returns 3010 when a reboot is pending, which is still a success for us
+        if %ERRORLEVEL% EQU 3010 exit /b 0
+        if %ERRORLEVEL% NEQ 0 exit /b %ERRORLEVEL%
+
+    - name: Verify ATL/MFC for VS2019 toolset
+      shell: cmd
+      run: |
+        if not exist "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Tools\MSVC\14.29.30133\atlmfc\include\afx.h" (
+          echo ERROR: MFC headers for v142 are missing
+          exit /b 1
+        )
+        echo v142 ATL/MFC is available
+
     - uses: microsoft/setup-msbuild@v1.1
 
     - name: Clear local NuGet cache (workaround for failed restores on windows-latest)
