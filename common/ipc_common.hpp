@@ -1,5 +1,6 @@
 ﻿#pragma once
-
+#ifndef IPC_COMMON_HPP
+#define IPC_COMMON_HPP
 #include <cstddef>
 #include <stdint.h>
 #include "windows.h"
@@ -87,24 +88,27 @@ CHECK_EL_MEMORY_ALIGN(info_page.device_dap_buffer_size, 4096 * 500 * 2 + 20 + 16
 
 #endif
 
+struct el_ipc_context {
+    el_memory_t        *shared_memory = nullptr;
+    HANDLE              producer_event = nullptr;
+    HANDLE              consumer_event = nullptr;
+};
 
-extern el_memory_t *k_shared_memory_ptr;
-extern HANDLE       k_producer_event;
-extern HANDLE       k_consumer_event;
-
-inline void produce_and_wait_consumer_response(int command_count, int data_len)
+inline void produce_and_wait_consumer_response(const el_ipc_context &ctx, int command_count, int data_len)
 {
-    k_shared_memory_ptr->producer_page.command_count = command_count;
-    k_shared_memory_ptr->producer_page.data_len      = data_len;
+    ctx.shared_memory->producer_page.command_count = command_count;
+    ctx.shared_memory->producer_page.data_len      = data_len;
 
-    k_shared_memory_ptr->consumer_page.command_response = 0xFFFFFFFF; // invalid value
+    ctx.shared_memory->consumer_page.command_response = 0xFFFFFFFF; // invalid value
 
-    SetEvent(k_producer_event);
+    SetEvent(ctx.producer_event);
 
-    WaitForSingleObject(k_consumer_event, INFINITE);
+    WaitForSingleObject(ctx.consumer_event, INFINITE);
 }
 
-inline void set_consumer_status(int status)
+inline void set_consumer_status(const el_ipc_context &ctx, int status)
 {
-    k_shared_memory_ptr->consumer_page.command_response = status;
+    ctx.shared_memory->consumer_page.command_response = status;
 }
+
+#endif

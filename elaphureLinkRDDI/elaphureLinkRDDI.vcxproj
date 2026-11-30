@@ -110,6 +110,7 @@
     <ClInclude Include="..\common\rddi_dap_swo.h" />
     <ClInclude Include="data\device_jtag_idcode.h" />
     <ClInclude Include="ElaphureLinkRDDIContext.h" />
+    <ClInclude Include="RddiSession.h" />
     <ClInclude Include="framework.h" />
     <ClInclude Include="pch.h" />
   </ItemGroup>

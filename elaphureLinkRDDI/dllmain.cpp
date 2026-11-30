@@ -6,19 +6,12 @@
 
 ElaphureLinkRDDIContext kContext;
 
-HANDLE       k_shared_memory_handle = nullptr;
-el_memory_t *k_shared_memory_ptr    = nullptr;
-
-HANDLE k_producer_event = nullptr;
-HANDLE k_consumer_event = nullptr;
-
 inline int  el_rddi_init();
 inline void el_rddi_deinit();
 
-
 inline int el_is_version_not_equal()
 {
-    return !(strcmp(k_shared_memory_ptr->info_page.version_string, EL_GIT_TAG_INFO) == 0);
+    return !(strcmp(kContext.get_mem()->info_page.version_string, EL_GIT_TAG_INFO) == 0);
 }
 
 
@@ -53,41 +46,42 @@ BOOL APIENTRY DllMain(HMODULE hModule,
 
 inline int el_rddi_init()
 {
-    k_shared_memory_handle = OpenFileMapping(FILE_MAP_ALL_ACCESS,
+    kContext.get_mem_handle() = OpenFileMapping(FILE_MAP_ALL_ACCESS,
                                              FALSE,
                                              EL_SHARED_MEMORY_NAME);
 
-    if (nullptr == k_shared_memory_handle || INVALID_HANDLE_VALUE == k_shared_memory_handle) {
+    if (nullptr == kContext.get_mem_handle() ||
+        INVALID_HANDLE_VALUE == kContext.get_mem_handle()) {
         return FALSE;
     }
 
-    void *ptr = MapViewOfFile(k_shared_memory_handle,
+    void *ptr = MapViewOfFile(kContext.get_mem_handle(),
                               FILE_MAP_ALL_ACCESS,
                               0,
                               0,
                               EL_SHARED_MEMORY_SIZE);
 
-    k_shared_memory_ptr = static_cast<el_memory_t *>(ptr);
-    if (nullptr == k_shared_memory_ptr) {
+    kContext.get_mem() = static_cast<el_memory_t *>(ptr);
+    if (nullptr == kContext.get_mem()) {
         return FALSE;
     }
 
 
-    k_producer_event = OpenEvent(EVENT_ALL_ACCESS,
+    kContext.ipc().producer_event = OpenEvent(EVENT_ALL_ACCESS,
                                  FALSE,
                                  EL_EVENT_PRODUCER_NAME);
 
-    if (nullptr == k_producer_event
-        || INVALID_HANDLE_VALUE == k_producer_event) {
+    if (nullptr == kContext.ipc().producer_event
+        || INVALID_HANDLE_VALUE == kContext.ipc().producer_event) {
         return FALSE;
     }
 
-    k_consumer_event = OpenEvent(EVENT_ALL_ACCESS,
+    kContext.ipc().consumer_event = OpenEvent(EVENT_ALL_ACCESS,
                                  FALSE,
                                  EL_EVENT_CONSUMER_NAME);
 
-    if (nullptr == k_consumer_event
-        || INVALID_HANDLE_VALUE == k_consumer_event) {
+    if (nullptr == kContext.ipc().consumer_event
+        || INVALID_HANDLE_VALUE == kContext.ipc().consumer_event) {
         return FALSE;
     }
 
@@ -96,9 +90,9 @@ inline int el_rddi_init()
 
 void el_rddi_deinit()
 {
-    CloseHandle(k_producer_event);
-    CloseHandle(k_consumer_event);
-    if (k_shared_memory_ptr != nullptr)
-        UnmapViewOfFile(k_shared_memory_ptr);
-    CloseHandle(k_shared_memory_handle);
+    CloseHandle(kContext.ipc().producer_event);
+    CloseHandle(kContext.ipc().consumer_event);
+    if (kContext.get_mem() != nullptr)
+        UnmapViewOfFile(kContext.get_mem());
+    CloseHandle(kContext.get_mem_handle());
 }

@@ -16,6 +16,7 @@
 #include <array>
 
 #include "ElaphureLinkRDDIContext.h"
+#include "RddiSession.h"
 
 #define EL_FORCE_DEBUGBREAK 0
 
@@ -25,7 +26,7 @@
 #define EL_DEBUG_BREAK()
 #endif
 
-#define DIV_ROUND_UP(n, d) (((n) + (d)-1) / (d))
+#define DIV_ROUND_UP(n, d) (((n) + (d) - 1) / (d))
 
 inline const uint8_t k_dap_reg_offset_map[] = {
     0x00, 0x04, 0x08, 0x0C, // for DP_0x0, DP_0x4, DP_0x8, DP_0xC
@@ -36,13 +37,12 @@ RDDI_FUNC int RDDI_Open(RDDIHandle *pHandle, const void *pDetails)
 {
     EL_DEBUG_BREAK();
 
-
     if (kContext.get_rddi_handle() != -1) {
         // already open
         return RDDI_TOOMANYCONNECTIONS;
     }
 
-    if (!k_shared_memory_ptr->info_page.is_proxy_ready) {
+    if (!kContext.get_mem()->info_page.is_proxy_ready) {
         // proxy not ready
         return RDDI_FAILED;
     }
@@ -56,12 +56,18 @@ RDDI_FUNC int RDDI_Open(RDDIHandle *pHandle, const void *pDetails)
         return RDDI_TOOMANYCONNECTIONS;
     }
 
-    *pHandle = 1;
-    kContext.set_rddi_handle(1);
+    const RDDIHandle handle = rddi_session_table().open(&kContext);
+    if (handle == 0) {
+        // already open
+        return RDDI_TOOMANYCONNECTIONS;
+    }
+
+    *pHandle = handle;
+    kContext.set_rddi_handle(handle);
 
     // Reset to default state to prevent false wake up
-    ResetEvent(k_consumer_event);
-    ResetEvent(k_producer_event);
+    ResetEvent(kContext.ipc().consumer_event);
+    ResetEvent(kContext.ipc().producer_event);
 
     // TODO: context status clean up
 
@@ -72,11 +78,18 @@ RDDI_FUNC int RDDI_Close(RDDIHandle handle)
 {
     EL_DEBUG_BREAK();
 
-    if (handle != kContext.get_rddi_handle()) {
+    ElaphureLinkRDDIContext *ctx = to_rddi_ctx(handle);
+    if (ctx == nullptr) {
         return RDDI_INVHANDLE;
     }
 
-    kContext.set_rddi_handle(-1); // set invalid handle
+    if (!rddi_session_table().close(handle)) {
+        return RDDI_INVHANDLE;
+    }
+
+    if (ctx->get_rddi_handle() == handle) {
+        ctx->set_rddi_handle(-1); // set invalid handle
+    }
 
     // TODO: context status clean up
 
@@ -107,7 +120,7 @@ RDDI_FUNC int DAP_Configure(const RDDIHandle handle, const char *configFileName)
 {
     EL_DEBUG_BREAK();
 
-    if (handle != kContext.get_rddi_handle()) {
+    if (to_rddi_ctx(handle) == nullptr) {
         return RDDI_INVHANDLE;
     }
     assert(configFileName == nullptr);
@@ -118,7 +131,7 @@ RDDI_FUNC int DAP_Connect(const RDDIHandle handle, RDDI_DAP_CONN_DETAILS *pConnD
 {
     EL_DEBUG_BREAK();
 
-    if (handle != kContext.get_rddi_handle()) {
+    if (to_rddi_ctx(handle) == nullptr) {
         return RDDI_INVHANDLE;
     }
 
@@ -155,7 +168,12 @@ RDDI_FUNC int DAP_ReadReg(const RDDIHandle handle, const int DAP_ID, const int r
 {
     EL_DEBUG_BREAK();
 
-    if (!k_shared_memory_ptr->info_page.is_proxy_ready) {
+    ElaphureLinkRDDIContext *ctx = to_rddi_ctx(handle);
+    if (ctx == nullptr) {
+        return RDDI_INVHANDLE;
+    }
+
+    if (!ctx->get_mem()->info_page.is_proxy_ready) {
         // proxy not ready
         return RDDI_FAILED;
     }
@@ -180,17 +198,17 @@ RDDI_FUNC int DAP_ReadReg(const RDDIHandle handle, const int DAP_ID, const int r
         transfer_request
     };
 
-    memcpy(&(k_shared_memory_ptr->producer_page.data), res_array.data(), res_array.size());
+    memcpy(&(ctx->get_mem()->producer_page.data), res_array.data(), res_array.size());
 
-    produce_and_wait_consumer_response(
+    produce_and_wait_consumer_response(ctx->ipc(),
         1, res_array.size());
 
-    if (k_shared_memory_ptr->consumer_page.command_response != DAP_RES_OK
-        || k_shared_memory_ptr->consumer_page.data_len != 4) {
+    if (ctx->get_mem()->consumer_page.command_response != DAP_RES_OK
+        || ctx->get_mem()->consumer_page.data_len != 4) {
         return RDDI_INTERNAL_ERROR;
     }
 
-    memcpy(value, k_shared_memory_ptr->consumer_page.data, 4);
+    memcpy(value, ctx->get_mem()->consumer_page.data, 4);
 
     return RDDI_SUCCESS;
 }
@@ -199,7 +217,12 @@ RDDI_FUNC int DAP_WriteReg(const RDDIHandle handle, const int DAP_ID, const int 
 {
     EL_DEBUG_BREAK();
 
-    if (!k_shared_memory_ptr->info_page.is_proxy_ready) {
+    ElaphureLinkRDDIContext *ctx = to_rddi_ctx(handle);
+    if (ctx == nullptr) {
+        return RDDI_INVHANDLE;
+    }
+
+    if (!ctx->get_mem()->info_page.is_proxy_ready) {
         // proxy not ready
         return RDDI_FAILED;
     }
@@ -222,11 +245,11 @@ RDDI_FUNC int DAP_WriteReg(const RDDIHandle handle, const int DAP_ID, const int 
             data[0], data[1], data[2], data[3] // data
         };
 
-        memcpy(&(k_shared_memory_ptr->producer_page.data), res_array.data(), res_array.size());
-        produce_and_wait_consumer_response(
+        memcpy(&(ctx->get_mem()->producer_page.data), res_array.data(), res_array.size());
+        produce_and_wait_consumer_response(ctx->ipc(),
             1, res_array.size()); // 1: transfer count
 
-        if (k_shared_memory_ptr->consumer_page.command_response != DAP_RES_OK) {
+        if (ctx->get_mem()->consumer_page.command_response != DAP_RES_OK) {
             return RDDI_INTERNAL_ERROR;
         }
 
@@ -245,12 +268,12 @@ RDDI_FUNC int DAP_WriteReg(const RDDIHandle handle, const int DAP_ID, const int 
         data[0], data[1], data[2], data[3] // data
     };
 
-    memcpy(&(k_shared_memory_ptr->producer_page.data), res_array.data(), command_length);
+    memcpy(&(ctx->get_mem()->producer_page.data), res_array.data(), command_length);
 
-    produce_and_wait_consumer_response(
+    produce_and_wait_consumer_response(ctx->ipc(),
         1, command_length); // 1: transfer count
 
-    if (k_shared_memory_ptr->consumer_page.command_response != DAP_RES_OK) {
+    if (ctx->get_mem()->consumer_page.command_response != DAP_RES_OK) {
         return RDDI_INTERNAL_ERROR;
     }
 
@@ -262,7 +285,12 @@ RDDI_FUNC int DAP_RegAccessBlock(const RDDIHandle handle, const int DAP_ID, cons
 {
     EL_DEBUG_BREAK();
 
-    if (!k_shared_memory_ptr->info_page.is_proxy_ready) {
+    ElaphureLinkRDDIContext *ctx = to_rddi_ctx(handle);
+    if (ctx == nullptr) {
+        return RDDI_INVHANDLE;
+    }
+
+    if (!ctx->get_mem()->info_page.is_proxy_ready) {
         // proxy not ready
         return RDDI_FAILED;
     }
@@ -322,13 +350,13 @@ RDDI_FUNC int DAP_RegAccessBlock(const RDDIHandle handle, const int DAP_ID, cons
 
     // return 0: OK
     auto start_request_and_get_response = [&](int transfer_count, int read_register_command_count) -> int {
-        memcpy(&(k_shared_memory_ptr->producer_page.data), dap_transfer_array.data(), dap_transfer_array.size());
-        produce_and_wait_consumer_response(
+        memcpy(&(ctx->get_mem()->producer_page.data), dap_transfer_array.data(), dap_transfer_array.size());
+        produce_and_wait_consumer_response(ctx->ipc(),
             transfer_count, dap_transfer_array.size());
 
-        if (k_shared_memory_ptr->consumer_page.command_response == DAP_RES_FAULT) {
+        if (ctx->get_mem()->consumer_page.command_response == DAP_RES_FAULT) {
             return RDDI_DAP_DP_STICKY_ERR;
-        } else if (k_shared_memory_ptr->consumer_page.command_response != DAP_RES_OK) {
+        } else if (ctx->get_mem()->consumer_page.command_response != DAP_RES_OK) {
             return RDDI_INTERNAL_ERROR;
         }
 
@@ -336,12 +364,12 @@ RDDI_FUNC int DAP_RegAccessBlock(const RDDIHandle handle, const int DAP_ID, cons
             return 0; // nothing to read
         }
 
-        if (k_shared_memory_ptr->consumer_page.data_len != read_register_command_count * 4) {
+        if (ctx->get_mem()->consumer_page.data_len != read_register_command_count * 4) {
             return RDDI_INTERNAL_ERROR;
         }
 
         assert(read_reg_index_array.size() == read_register_command_count);
-        const int *p_res_data = reinterpret_cast<const int *>(k_shared_memory_ptr->consumer_page.data);
+        const int *p_res_data = reinterpret_cast<const int *>(ctx->get_mem()->consumer_page.data);
         for (int j = 0; j < read_register_command_count; j++) {
             int index        = read_reg_index_array[j];
             dataArray[index] = p_res_data[j];
@@ -508,7 +536,12 @@ RDDI_FUNC int DAP_RegWriteRepeat(const RDDIHandle handle, const int DAP_ID, cons
 {
     EL_DEBUG_BREAK();
 
-    if (!k_shared_memory_ptr->info_page.is_proxy_ready) {
+    ElaphureLinkRDDIContext *ctx = to_rddi_ctx(handle);
+    if (ctx == nullptr) {
+        return RDDI_INVHANDLE;
+    }
+
+    if (!ctx->get_mem()->info_page.is_proxy_ready) {
         // proxy not ready
         return RDDI_FAILED;
     }
@@ -546,12 +579,12 @@ RDDI_FUNC int DAP_RegWriteRepeat(const RDDIHandle handle, const int DAP_ID, cons
         req_array[2] = p_transfer_count[0];
         req_array[3] = p_transfer_count[1];
         // copy data to buffer
-        memcpy(&(k_shared_memory_ptr->producer_page.data), req_array.data(), header_length);
-        memcpy(&(k_shared_memory_ptr->producer_page.data[header_length]), &dataArray[i], 4 * transfer_count);
+        memcpy(&(ctx->get_mem()->producer_page.data), req_array.data(), header_length);
+        memcpy(&(ctx->get_mem()->producer_page.data[header_length]), &dataArray[i], 4 * transfer_count);
 
-        produce_and_wait_consumer_response(transfer_count, header_length + 4 * transfer_count);
+        produce_and_wait_consumer_response(ctx->ipc(), transfer_count, header_length + 4 * transfer_count);
 
-        if (k_shared_memory_ptr->consumer_page.command_response != DAP_RES_OK) {
+        if (ctx->get_mem()->consumer_page.command_response != DAP_RES_OK) {
             return RDDI_INTERNAL_ERROR;
         }
     }
@@ -565,7 +598,12 @@ RDDI_FUNC int DAP_RegReadRepeat(const RDDIHandle handle, const int DAP_ID, const
 {
     EL_DEBUG_BREAK();
 
-    if (!k_shared_memory_ptr->info_page.is_proxy_ready) {
+    ElaphureLinkRDDIContext *ctx = to_rddi_ctx(handle);
+    if (ctx == nullptr) {
+        return RDDI_INVHANDLE;
+    }
+
+    if (!ctx->get_mem()->info_page.is_proxy_ready) {
         // proxy not ready
         return RDDI_FAILED;
     }
@@ -595,17 +633,17 @@ RDDI_FUNC int DAP_RegReadRepeat(const RDDIHandle handle, const int DAP_ID, const
         transfer_request
     };
 
-    memcpy(&(k_shared_memory_ptr->producer_page.data), req_array.data(), req_array.size());
+    memcpy(&(ctx->get_mem()->producer_page.data), req_array.data(), req_array.size());
 
-    produce_and_wait_consumer_response(
+    produce_and_wait_consumer_response(ctx->ipc(),
         numRepeats, req_array.size());
 
-    if (k_shared_memory_ptr->consumer_page.command_response != DAP_RES_OK
-        || k_shared_memory_ptr->consumer_page.data_len != numRepeats * 4) {
+    if (ctx->get_mem()->consumer_page.command_response != DAP_RES_OK
+        || ctx->get_mem()->consumer_page.data_len != numRepeats * 4) {
         return RDDI_INTERNAL_ERROR;
     }
 
-    memcpy(dataArray, k_shared_memory_ptr->consumer_page.data, 4 * numRepeats);
+    memcpy(dataArray, ctx->get_mem()->consumer_page.data, 4 * numRepeats);
 
     return RDDI_SUCCESS;
 }
@@ -646,7 +684,7 @@ RDDI_FUNC int CMSIS_DAP_Detect(const RDDIHandle handle, int *noOfIFs)
 {
     EL_DEBUG_BREAK();
 
-    if (handle != kContext.get_rddi_handle()) {
+    if (to_rddi_ctx(handle) == nullptr) {
         return RDDI_INVHANDLE;
     }
 
@@ -659,11 +697,12 @@ RDDI_FUNC int CMSIS_DAP_Identify(const RDDIHandle handle, int ifNo, int idNo, ch
 {
     EL_DEBUG_BREAK();
 
-    if (handle != kContext.get_rddi_handle()) {
+    ElaphureLinkRDDIContext *ctx = to_rddi_ctx(handle);
+    if (ctx == nullptr) {
         return RDDI_INVHANDLE;
     }
 
-    if (!k_shared_memory_ptr->info_page.is_proxy_ready) {
+    if (!ctx->get_mem()->info_page.is_proxy_ready) {
         // proxy not ready
         return RDDI_FAILED;
     }
@@ -675,18 +714,18 @@ RDDI_FUNC int CMSIS_DAP_Identify(const RDDIHandle handle, int ifNo, int idNo, ch
     switch (idNo) {
         case 2:
             // port identify string, must include substring "CMSIS-DAP"
-            src_len = strlen(k_shared_memory_ptr->info_page.product_name);
-            strncpy_s(str, len, k_shared_memory_ptr->info_page.product_name, len - 1);
+            src_len = strlen(ctx->get_mem()->info_page.product_name);
+            strncpy_s(str, len, ctx->get_mem()->info_page.product_name, len - 1);
             break;
         case 3:
             // Serial No string
-            src_len = strlen(k_shared_memory_ptr->info_page.serial_number);
-            strncpy_s(str, len, k_shared_memory_ptr->info_page.serial_number, len - 1);
+            src_len = strlen(ctx->get_mem()->info_page.serial_number);
+            strncpy_s(str, len, ctx->get_mem()->info_page.serial_number, len - 1);
             break;
         case 4:
             // Firmware string
-            src_len = strlen(k_shared_memory_ptr->info_page.firmware_version);
-            strncpy_s(str, len, k_shared_memory_ptr->info_page.firmware_version, len - 1);
+            src_len = strlen(ctx->get_mem()->info_page.firmware_version);
+            strncpy_s(str, len, ctx->get_mem()->info_page.firmware_version, len - 1);
             break;
         default:
             break;
@@ -702,7 +741,8 @@ RDDI_FUNC int CMSIS_DAP_ConfigureInterface(const RDDIHandle handle, int ifNo, ch
 
     EL_DEBUG_BREAK();
 
-    if (handle != kContext.get_rddi_handle()) {
+    ElaphureLinkRDDIContext *ctx = to_rddi_ctx(handle);
+    if (ctx == nullptr) {
         return RDDI_INVHANDLE;
     }
 
@@ -745,7 +785,7 @@ RDDI_FUNC int CMSIS_DAP_ConfigureInterface(const RDDIHandle handle, int ifNo, ch
         p++;
     }
 
-    kContext.set_debug_configure_from_list(command_list);
+    ctx->set_debug_configure_from_list(command_list);
 
     return RDDI_SUCCESS;
 }
@@ -754,7 +794,8 @@ RDDI_FUNC int CMSIS_DAP_ConfigureDAP(const RDDIHandle handle, const char *str)
 {
     EL_DEBUG_BREAK();
 
-    if (handle != kContext.get_rddi_handle()) {
+    ElaphureLinkRDDIContext *ctx = to_rddi_ctx(handle);
+    if (ctx == nullptr) {
         return RDDI_INVHANDLE;
     }
 
@@ -792,7 +833,7 @@ RDDI_FUNC int CMSIS_DAP_ConfigureDAP(const RDDIHandle handle, const char *str)
         p++;
     }
 
-    kContext.set_debug_configure(key_str, value_str);
+    ctx->set_debug_configure(key_str, value_str);
 
     return RDDI_SUCCESS;
 }
@@ -801,7 +842,7 @@ RDDI_FUNC int CMSIS_DAP_GetGUID(const RDDIHandle handle, int ifNo, char *str, co
 {
     EL_DEBUG_BREAK();
 
-    if (handle != kContext.get_rddi_handle()) {
+    if (to_rddi_ctx(handle) == nullptr) {
         return RDDI_INVHANDLE;
     }
 
@@ -816,7 +857,7 @@ RDDI_FUNC int CMSIS_DAP_Capabilities(const RDDIHandle handle, int ifNo, int *cap
     //EL_TODO TODO: check device caps
     EL_DEBUG_BREAK();
 
-    if (handle != kContext.get_rddi_handle()) {
+    if (to_rddi_ctx(handle) == nullptr) {
         return RDDI_INVHANDLE;
     }
 
@@ -831,19 +872,21 @@ RDDI_FUNC int CMSIS_DAP_DetectNumberOfDAPs(const RDDIHandle handle, int *noOfDAP
 {
     //EL_TODO_IMPORTANT
     EL_DEBUG_BREAK();
-    if (!k_shared_memory_ptr->info_page.is_proxy_ready) {
+
+    ElaphureLinkRDDIContext *ctx = to_rddi_ctx(handle);
+    if (ctx == nullptr) {
+        return RDDI_INVHANDLE;
+    }
+
+    if (!ctx->get_mem()->info_page.is_proxy_ready) {
         // proxy not ready
         return RDDI_FAILED;
     }
 
     // TODO: check device? // send configuration, and get the list of DAP
 
-    if (handle != kContext.get_rddi_handle()) {
-        return RDDI_INVHANDLE;
-    }
-
     // for JTAG
-    if (!kContext.is_swd_debug_port()) {
+    if (!ctx->is_swd_debug_port()) {
         return rddi_cmsis_dap_probe_jtag_device(handle, noOfDAPs);
     }
 
@@ -865,25 +908,25 @@ RDDI_FUNC int CMSIS_DAP_DetectNumberOfDAPs(const RDDIHandle handle, int *noOfDAP
     };
 
     // set clock
-    int clock = kContext.get_debug_clock();
+    int clock = ctx->get_debug_clock();
     memcpy(&req_array[4], &clock, 4);
 
     // copy to buffer
-    k_shared_memory_ptr->producer_page.data[0] = 0x7F;
-    k_shared_memory_ptr->producer_page.data[1] = command_count;
-    memcpy(&(k_shared_memory_ptr->producer_page.data[2]), req_array.data(), req_array_len);
+    ctx->get_mem()->producer_page.data[0] = 0x7F;
+    ctx->get_mem()->producer_page.data[1] = command_count;
+    memcpy(&(ctx->get_mem()->producer_page.data[2]), req_array.data(), req_array_len);
 
     // start transfer!
-    produce_and_wait_consumer_response(
+    produce_and_wait_consumer_response(ctx->ipc(),
         1, // 1 for DAP_Transfer
         2 + req_array_len);
 
     // read response data
-    if (k_shared_memory_ptr->consumer_page.command_response != DAP_RES_OK) {
+    if (ctx->get_mem()->consumer_page.command_response != DAP_RES_OK) {
         return RDDI_INTERNAL_ERROR; // FIXME: RDDI_FAIL
     }
 
-    uint32_t *p_data  = reinterpret_cast<uint32_t *>(&(k_shared_memory_ptr->consumer_page.data[0]));
+    uint32_t *p_data  = reinterpret_cast<uint32_t *>(&(ctx->get_mem()->consumer_page.data[0]));
     uint32_t  idcode1 = *p_data;
 
 
@@ -898,17 +941,17 @@ RDDI_FUNC int CMSIS_DAP_DetectNumberOfDAPs(const RDDIHandle handle, int *noOfDAP
 
 
     // copy to buffer
-    k_shared_memory_ptr->producer_page.data[0] = 0x7F;
-    k_shared_memory_ptr->producer_page.data[1] = resend_command_count;
-    memcpy(&(k_shared_memory_ptr->producer_page.data[2]), resend_req_array.data(), resend_req_len);
+    ctx->get_mem()->producer_page.data[0] = 0x7F;
+    ctx->get_mem()->producer_page.data[1] = resend_command_count;
+    memcpy(&(ctx->get_mem()->producer_page.data[2]), resend_req_array.data(), resend_req_len);
 
 
-    produce_and_wait_consumer_response(
+    produce_and_wait_consumer_response(ctx->ipc(),
         1, // 1 for DAP_Transfer
         2 + resend_req_len);
 
     // read response
-    if (k_shared_memory_ptr->consumer_page.command_response != DAP_RES_OK) {
+    if (ctx->get_mem()->consumer_page.command_response != DAP_RES_OK) {
         return RDDI_INTERNAL_ERROR;
     }
 
@@ -919,7 +962,7 @@ RDDI_FUNC int CMSIS_DAP_DetectNumberOfDAPs(const RDDIHandle handle, int *noOfDAP
     }
 
 
-    auto &idcode_list = kContext.get_dap_idcode_list();
+    auto &idcode_list = ctx->get_dap_idcode_list();
     idcode_list.clear();
     idcode_list.push_back(idcode1);
 
@@ -936,12 +979,13 @@ RDDI_FUNC int CMSIS_DAP_DetectDAPIDList(const RDDIHandle handle, int *DAP_ID_Arr
     //EL_TODO_IMPORTANT
     EL_DEBUG_BREAK(); // TODO: JTAG
 
-    if (handle != kContext.get_rddi_handle()) {
+    ElaphureLinkRDDIContext *ctx = to_rddi_ctx(handle);
+    if (ctx == nullptr) {
         return RDDI_INVHANDLE;
     }
 
 
-    const auto &idcode_list = kContext.get_dap_idcode_list();
+    const auto &idcode_list = ctx->get_dap_idcode_list();
 
     auto sz = (std::min)(sizeOfArray, idcode_list.size());
 
@@ -958,7 +1002,8 @@ RDDI_FUNC int CMSIS_DAP_Commands(const RDDIHandle handle, int num, unsigned char
 {
     ////EL_TODO
     //__debugbreak();
-    if (handle != kContext.get_rddi_handle()) {
+    ElaphureLinkRDDIContext *ctx = to_rddi_ctx(handle);
+    if (ctx == nullptr) {
         return RDDI_INVHANDLE;
     }
 
@@ -974,12 +1019,12 @@ RDDI_FUNC int CMSIS_DAP_Commands(const RDDIHandle handle, int num, unsigned char
 
     // only process reset target now
 
-    memcpy(&(k_shared_memory_ptr->producer_page.data), command, 1);
+    memcpy(&(ctx->get_mem()->producer_page.data), command, 1);
 
-    produce_and_wait_consumer_response(
+    produce_and_wait_consumer_response(ctx->ipc(),
         1, 1);
 
-    if (k_shared_memory_ptr->consumer_page.command_response != DAP_RES_OK) {
+    if (ctx->get_mem()->consumer_page.command_response != DAP_RES_OK) {
         return RDDI_INTERNAL_ERROR;
     }
 
@@ -1015,21 +1060,22 @@ RDDI_FUNC int CMSIS_DAP_SWJ_Sequence(const RDDIHandle handle, int num, unsigned 
 {
     EL_DEBUG_BREAK();
 
-    if (handle != kContext.get_rddi_handle()) {
+    ElaphureLinkRDDIContext *ctx = to_rddi_ctx(handle);
+    if (ctx == nullptr) {
         return RDDI_INVHANDLE;
     }
 
     int nbytes = DIV_ROUND_UP(num, 8);
 
     // copy to buffer
-    k_shared_memory_ptr->producer_page.data[0] = 0x12; // DAP_SWJ_Sequence
-    k_shared_memory_ptr->producer_page.data[1] = num;
-    memcpy(&(k_shared_memory_ptr->producer_page.data[2]), request, nbytes);
+    ctx->get_mem()->producer_page.data[0] = 0x12; // DAP_SWJ_Sequence
+    ctx->get_mem()->producer_page.data[1] = num;
+    memcpy(&(ctx->get_mem()->producer_page.data[2]), request, nbytes);
 
-    produce_and_wait_consumer_response(1, 2 + nbytes);
+    produce_and_wait_consumer_response(ctx->ipc(), 1, 2 + nbytes);
 
     // read response
-    if (k_shared_memory_ptr->consumer_page.command_response != DAP_RES_OK) {
+    if (ctx->get_mem()->consumer_page.command_response != DAP_RES_OK) {
         return RDDI_INTERNAL_ERROR;
     }
 
@@ -1084,7 +1130,8 @@ RDDI_FUNC int CMSIS_DAP_SWJ_Pins(const RDDIHandle handle, unsigned char pinselec
 {
     EL_DEBUG_BREAK();
 
-    if (handle != kContext.get_rddi_handle()) {
+    ElaphureLinkRDDIContext *ctx = to_rddi_ctx(handle);
+    if (ctx == nullptr) {
         return RDDI_INVHANDLE;
     }
 
@@ -1094,16 +1141,16 @@ RDDI_FUNC int CMSIS_DAP_SWJ_Pins(const RDDIHandle handle, unsigned char pinselec
     };
 
     memcpy(req.data() + 3, &wait, sizeof(int));
-    memcpy(k_shared_memory_ptr->producer_page.data, req.data(), len);
+    memcpy(ctx->get_mem()->producer_page.data, req.data(), len);
 
-    produce_and_wait_consumer_response(1, len);
+    produce_and_wait_consumer_response(ctx->ipc(), 1, len);
 
-    if (k_shared_memory_ptr->consumer_page.command_response != DAP_RES_OK) {
+    if (ctx->get_mem()->consumer_page.command_response != DAP_RES_OK) {
         return RDDI_INTERNAL_ERROR;
     }
 
     // If not support read pinout, then set res as 0xFFFFFFFF
-    *res = k_shared_memory_ptr->consumer_page.data[0];
+    *res = ctx->get_mem()->consumer_page.data[0];
 
     return RDDI_SUCCESS;
 }

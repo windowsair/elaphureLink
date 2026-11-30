@@ -13,8 +13,9 @@ using asio::ip::tcp;
 class SocketClient
 {
     public:
-    SocketClient()
-        : is_running_(false),
+    explicit SocketClient(el_ipc_context &ipc)
+        : ipc_(ipc),
+          is_running_(false),
           connect_callback_(nullptr),
           disconnect_callback_(nullptr)
     {
@@ -55,10 +56,10 @@ class SocketClient
     {
         is_running_ = false;
         if (k_is_proxy_init) {
-            k_shared_memory_ptr->info_page.is_proxy_ready       = 0;
-            k_shared_memory_ptr->consumer_page.command_response = 0xFFFFFFFF; // invalid value
-            SetEvent(k_producer_event);                                       // wake up
-            SetEvent(k_consumer_event);
+            ipc_.shared_memory->info_page.is_proxy_ready       = 0;
+            ipc_.shared_memory->consumer_page.command_response = 0xFFFFFFFF; // invalid value
+            SetEvent(ipc_.producer_event);                                       // wake up
+            SetEvent(ipc_.consumer_event);
         }
 
         socket_.get()->close();
@@ -149,10 +150,10 @@ class SocketClient
     {
         is_running_ = false;
         if (k_is_proxy_init) {
-            k_shared_memory_ptr->info_page.is_proxy_ready       = 0;
-            k_shared_memory_ptr->consumer_page.command_response = 0xFFFFFFFF; // invalid value
-            SetEvent(k_producer_event);                                       // wake up
-            SetEvent(k_consumer_event);
+            ipc_.shared_memory->info_page.is_proxy_ready       = 0;
+            ipc_.shared_memory->consumer_page.command_response = 0xFFFFFFFF; // invalid value
+            SetEvent(ipc_.producer_event);                                       // wake up
+            SetEvent(ipc_.consumer_event);
         }
 
         asio::post(get_io_context(),
@@ -197,6 +198,7 @@ class SocketClient
 
 
     private:
+    el_ipc_context         &ipc_;
     bool                    is_running_;
     bool                    is_running_post_done_;
     std::mutex              running_status_mutex_;

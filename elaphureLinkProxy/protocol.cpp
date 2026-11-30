@@ -112,7 +112,7 @@ void SocketClient::get_device_info()
         return;
     }
     int len = info_res_buffer[1];
-    memcpy(&(k_shared_memory_ptr->info_page.product_name), &info_res_buffer[2], len);
+    memcpy(&(ipc_.shared_memory->info_page.product_name), &info_res_buffer[2], len);
 
 
 
@@ -120,24 +120,24 @@ void SocketClient::get_device_info()
         return;
     }
     len = info_res_buffer[1];
-    memcpy(&(k_shared_memory_ptr->info_page.serial_number), &info_res_buffer[2], len);
+    memcpy(&(ipc_.shared_memory->info_page.serial_number), &info_res_buffer[2], len);
 
     if (!get_dap_info({ 0x00, 0x04 })) { // CMSIS-DAP Protocol Version(firmware version)
         return;
     }
     len = info_res_buffer[1];
-    memcpy(&(k_shared_memory_ptr->info_page.firmware_version), &info_res_buffer[2], len);
+    memcpy(&(ipc_.shared_memory->info_page.firmware_version), &info_res_buffer[2], len);
 
     if (!get_dap_info({ 0x00, 0xF0 })) { // Capabilities
         return;
     }
     len = info_res_buffer[1];
     assert(len == 1 || len == 2);
-    memcpy(&(k_shared_memory_ptr->info_page.capabilities), &info_res_buffer[2], len);
+    memcpy(&(ipc_.shared_memory->info_page.capabilities), &info_res_buffer[2], len);
 
 
     // Ready to receive data of RDDI
-    k_shared_memory_ptr->info_page.is_proxy_ready = 1;
+    ipc_.shared_memory->info_page.is_proxy_ready = 1;
     notify_connection_status(true, "connect succeeded");
     return do_data_process();
 }
@@ -150,13 +150,13 @@ void SocketClient::do_data_process()
 
     for (;;) {
         // step1: send request
-        WaitForSingleObject(k_producer_event, INFINITE);
+        WaitForSingleObject(ipc_.producer_event, INFINITE);
         if (!is_running_) {
             return; // socket close
         }
 
         asio::write(get_socket(),
-                    asio::buffer(&(k_shared_memory_ptr->producer_page.data), k_shared_memory_ptr->producer_page.data_len),
+                    asio::buffer(&(ipc_.shared_memory->producer_page.data), ipc_.shared_memory->producer_page.data_len),
                     ec);
         if (ec) {
             set_running_status(false, ec.message());
@@ -196,7 +196,7 @@ void SocketClient::do_data_process()
 
                 case ID_DAP_TransferConfigure: {
                     p += 2;
-                    set_consumer_status(DAP_RES_OK); // FIXME: check response status?
+                    set_consumer_status(ipc_, DAP_RES_OK); // FIXME: check response status?
                     break;
                 }
                 case ID_DAP_Transfer: {
@@ -204,14 +204,14 @@ void SocketClient::do_data_process()
                     int status         = (int)*++p;
                     p++; // point to data
 
-                    if (transfer_count != k_shared_memory_ptr->producer_page.command_count) {
+                    if (transfer_count != ipc_.shared_memory->producer_page.command_count) {
                         out_flag = true;
 
-                        set_consumer_status(DAP_RES_FAULT);
+                        set_consumer_status(ipc_, DAP_RES_FAULT);
                         break;
                     }
 
-                    set_consumer_status(status);
+                    set_consumer_status(ipc_, status);
                     if (status != DAP_RES_OK) {
                         // not OK
                         out_flag = true;
@@ -220,8 +220,8 @@ void SocketClient::do_data_process()
 
                     int remain_data_len = data_len - (p - res_buffer.data());
                     assert(remain_data_len % 4 == 0); // FIXME: close and clean up
-                    k_shared_memory_ptr->consumer_page.data_len = remain_data_len;
-                    memcpy(k_shared_memory_ptr->consumer_page.data, p, remain_data_len);
+                    ipc_.shared_memory->consumer_page.data_len = remain_data_len;
+                    memcpy(ipc_.shared_memory->consumer_page.data, p, remain_data_len);
 
                     break;
                 }
@@ -234,15 +234,15 @@ void SocketClient::do_data_process()
                     const int status = *p++;
 
 
-                    if (transfer_count != k_shared_memory_ptr->producer_page.command_count) {
+                    if (transfer_count != ipc_.shared_memory->producer_page.command_count) {
                         // FIXME:
                         out_flag = true;
 
-                        set_consumer_status(DAP_RES_FAULT);
+                        set_consumer_status(ipc_, DAP_RES_FAULT);
                         break;
                     }
 
-                    set_consumer_status(status);
+                    set_consumer_status(ipc_, status);
                     if (status != DAP_RES_OK && status != DAP_RES_FAULT) {
                         // not OK
                         out_flag = true;
@@ -251,18 +251,18 @@ void SocketClient::do_data_process()
 
                     const int remain_data_len = data_len - (p - res_buffer.data());
                     assert(remain_data_len % 4 == 0); // FIXME:
-                    k_shared_memory_ptr->consumer_page.data_len = remain_data_len;
-                    memcpy(k_shared_memory_ptr->consumer_page.data, p, remain_data_len);
+                    ipc_.shared_memory->consumer_page.data_len = remain_data_len;
+                    memcpy(ipc_.shared_memory->consumer_page.data, p, remain_data_len);
 
                     break;
                 }
 
                 case ID_DAP_WriteABORT: {
                     if (*(p + 1) != 0) { // status code
-                        set_consumer_status(DAP_RES_FAULT);
+                        set_consumer_status(ipc_, DAP_RES_FAULT);
                         out_flag = true;
                     } else {
-                        set_consumer_status(DAP_RES_OK);
+                        set_consumer_status(ipc_, DAP_RES_OK);
                     }
 
                     break;
@@ -273,15 +273,15 @@ void SocketClient::do_data_process()
                     break;
                 }
                 case ID_DAP_SWJ_Pins: {
-                    k_shared_memory_ptr->consumer_page.data_len = 1;
-                    k_shared_memory_ptr->consumer_page.data[0]  = *(p + 1);
-                    set_consumer_status(DAP_RES_OK);
+                    ipc_.shared_memory->consumer_page.data_len = 1;
+                    ipc_.shared_memory->consumer_page.data[0]  = *(p + 1);
+                    set_consumer_status(ipc_, DAP_RES_OK);
                     p += 2;
                     break;
                 }
                 case ID_DAP_JTAG_Sequence: {
                     if (*(p + 1) != 0) { // status code
-                        set_consumer_status(DAP_RES_FAULT);
+                        set_consumer_status(ipc_, DAP_RES_FAULT);
                         out_flag = true;
                         break;
                     }
@@ -289,15 +289,15 @@ void SocketClient::do_data_process()
                     p += 2;
 
                     const int remain_data_len = data_len - (p - res_buffer.data());
-                    if (remain_data_len != k_shared_memory_ptr->producer_page.command_count) {
+                    if (remain_data_len != ipc_.shared_memory->producer_page.command_count) {
                         out_flag = true;
-                        set_consumer_status(DAP_RES_FAULT);
+                        set_consumer_status(ipc_, DAP_RES_FAULT);
                         break;
                     }
-                    k_shared_memory_ptr->consumer_page.data_len = remain_data_len;
-                    memcpy(k_shared_memory_ptr->consumer_page.data, p, remain_data_len);
+                    ipc_.shared_memory->consumer_page.data_len = remain_data_len;
+                    memcpy(ipc_.shared_memory->consumer_page.data, p, remain_data_len);
 
-                    set_consumer_status(DAP_RES_OK);
+                    set_consumer_status(ipc_, DAP_RES_OK);
                     break;
                 }
 
@@ -305,7 +305,7 @@ void SocketClient::do_data_process()
                     int status = *(p + 1);
                     p += 2;
 
-                    set_consumer_status(status == 0 ? DAP_RES_OK : DAP_RES_ERROR);
+                    set_consumer_status(ipc_, status == 0 ? DAP_RES_OK : DAP_RES_ERROR);
                     break;
                 }
 
@@ -317,7 +317,7 @@ void SocketClient::do_data_process()
                     int status = *(p + 1);
                     p += 2;
 
-                    set_consumer_status(status == 0 ? DAP_RES_OK : DAP_RES_ERROR);
+                    set_consumer_status(ipc_, status == 0 ? DAP_RES_OK : DAP_RES_ERROR);
                     break;
                 }
                 case ID_DAP_SWD_Configure: {
@@ -341,6 +341,6 @@ void SocketClient::do_data_process()
 
 
         // step4: notify
-        SetEvent(k_consumer_event);
+        SetEvent(ipc_.consumer_event);
     }
 }

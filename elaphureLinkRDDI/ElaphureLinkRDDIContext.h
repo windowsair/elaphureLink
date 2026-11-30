@@ -14,11 +14,10 @@
 #include <string>
 #include <vector>
 
-
 class ElaphureLinkRDDIContext
 {
     public:
-    ElaphureLinkRDDIContext()
+    ElaphureLinkRDDIContext() : shared_memory_handle_(nullptr)
     {
         rddi_handle_ = -1; // invalid handle
 
@@ -30,7 +29,6 @@ class ElaphureLinkRDDIContext
         is_swo_enable_ = false;
         swo_baudrate_  = 0;
     }
-
 
     using command_key_t   = std::string;
     using command_value_t = std::string;
@@ -48,10 +46,6 @@ class ElaphureLinkRDDIContext
 
     RDDIHandle get_rddi_handle()
     {
-        // FIXME: ?
-        if (!k_shared_memory_ptr->info_page.is_proxy_ready) {
-            rddi_handle_ = INVALID_RDDI_HANDLE_NUM;
-        }
         return rddi_handle_;
     }
 
@@ -75,7 +69,27 @@ class ElaphureLinkRDDIContext
         PORT_JTAG = 1
     };
 
+    // ipc
+    auto &get_mem()
+    {
+        return ipc_.shared_memory;
+    }
+
+    auto &ipc()
+    {
+        return ipc_;
+    }
+
+    auto &get_mem_handle()
+    {
+        return shared_memory_handle_;
+    }
+
     private:
+    // ipc
+    el_ipc_context  ipc_;
+    HANDLE          shared_memory_handle_;
+
     private:
     RDDIHandle rddi_handle_;
     // basic setting
@@ -92,6 +106,5 @@ class ElaphureLinkRDDIContext
     // info
     std::vector<uint32_t> idcode_list_;
 };
-
 
 extern ElaphureLinkRDDIContext kContext;

@@ -1,26 +1,25 @@
-﻿#include "pch.h"
+#include "pch.h"
 
 #include "../common/git_info.hpp"
 
 bool k_is_proxy_init = false;
-
-HANDLE       k_shared_memory_handle = nullptr;
-el_memory_t *k_shared_memory_ptr    = nullptr;
-
-HANDLE k_producer_event = nullptr;
-HANDLE k_consumer_event = nullptr;
 
 struct WindowsVersionNumber k_windows_version_number;
 
 #define DECLARE_DLL_FUNCTION(fn, type, dll) \
     auto fn = reinterpret_cast<type>(GetProcAddress(GetModuleHandleW(L##dll), #fn))
 
+el_ipc_context &el_proxy_ipc();
+HANDLE &el_proxy_shared_memory_handle();
 
 inline void el_proxy_deinit();
 
 inline void fill_el_version_string()
 {
-    strncpy_s(k_shared_memory_ptr->info_page.version_string, sizeof(k_shared_memory_ptr->info_page.version_string), EL_GIT_TAG_INFO, sizeof(k_shared_memory_ptr->info_page.version_string) - 1);
+    strncpy_s(el_proxy_ipc().shared_memory->info_page.version_string,
+              sizeof(el_proxy_ipc().shared_memory->info_page.version_string),
+              EL_GIT_TAG_INFO,
+              sizeof(el_proxy_ipc().shared_memory->info_page.version_string) - 1);
 }
 
 BOOL APIENTRY DllMain(HMODULE hModule,
@@ -67,41 +66,42 @@ PROXY_DLL_FUNCTION int el_proxy_init()
     if (k_is_proxy_init) {
         return 0;
     }
-    k_shared_memory_handle = CreateFileMapping(INVALID_HANDLE_VALUE,
+    el_proxy_shared_memory_handle() = CreateFileMapping(INVALID_HANDLE_VALUE,
                                                NULL,
                                                PAGE_READWRITE,
                                                0,
                                                EL_SHARED_MEMORY_SIZE,
                                                EL_SHARED_MEMORY_NAME);
-    if (nullptr == k_shared_memory_handle || INVALID_HANDLE_VALUE == k_shared_memory_handle) {
+    if (nullptr == el_proxy_shared_memory_handle() || INVALID_HANDLE_VALUE == el_proxy_shared_memory_handle()) {
         return -1;
     }
 
 
-    void *ptr = MapViewOfFile(k_shared_memory_handle,
+    void *ptr = MapViewOfFile(el_proxy_shared_memory_handle(),
                               FILE_MAP_ALL_ACCESS,
                               0,
                               0,
                               EL_SHARED_MEMORY_SIZE);
 
-    k_shared_memory_ptr = static_cast<el_memory_t *>(ptr);
+    el_proxy_ipc().shared_memory = static_cast<el_memory_t *>(ptr);
 
-    if (nullptr == k_shared_memory_ptr) {
+    if (nullptr == el_proxy_ipc().shared_memory) {
         return -1;
     }
 
-    k_producer_event = CreateEvent(NULL,
+    el_proxy_ipc().producer_event = CreateEvent(NULL,
                                    FALSE, // auto reset
                                    FALSE,
                                    EL_EVENT_PRODUCER_NAME);
 
-    k_consumer_event = CreateEvent(NULL,
+    el_proxy_ipc().consumer_event = CreateEvent(NULL,
                                    FALSE, // auto reset
                                    FALSE,
                                    EL_EVENT_CONSUMER_NAME);
 
-    if (nullptr == k_producer_event || nullptr == k_consumer_event
-        || INVALID_HANDLE_VALUE == k_producer_event || INVALID_HANDLE_VALUE == k_consumer_event) {
+    if (nullptr == el_proxy_ipc().producer_event || nullptr == el_proxy_ipc().consumer_event
+        || INVALID_HANDLE_VALUE == el_proxy_ipc().producer_event
+        || INVALID_HANDLE_VALUE == el_proxy_ipc().consumer_event) {
         return -1;
     }
 
@@ -121,14 +121,14 @@ PROXY_DLL_FUNCTION void el_proxy_change_config(struct el_proxy_config *config)
             return;
     }
 
-    k_shared_memory_ptr->info_page.enable_vendor_command = config->enable_vendor_command;
+    el_proxy_ipc().shared_memory->info_page.enable_vendor_command = config->enable_vendor_command;
 }
 
 inline void el_proxy_deinit()
 {
-    CloseHandle(k_producer_event);
-    CloseHandle(k_consumer_event);
-    if (k_shared_memory_ptr != nullptr)
-        UnmapViewOfFile(k_shared_memory_ptr);
-    CloseHandle(k_shared_memory_handle);
+    CloseHandle(el_proxy_ipc().producer_event);
+    CloseHandle(el_proxy_ipc().consumer_event);
+    if (el_proxy_ipc().shared_memory != nullptr)
+        UnmapViewOfFile(el_proxy_ipc().shared_memory);
+    CloseHandle(el_proxy_shared_memory_handle());
 }

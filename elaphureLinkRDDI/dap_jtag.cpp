@@ -16,7 +16,7 @@
 
 #include "data/device_jtag_idcode.h"
 #include "ElaphureLinkRDDIContext.h"
-
+#include "RddiSession.h"
 
 inline uint32_t count_1bits(uint32_t x)
 {
@@ -67,9 +67,9 @@ inline int get_jtag_scan_chain_devices_num(const uint32_t *tdo_response, int tdo
     return count;
 }
 
-inline void get_jtag_device_idcode(const int device_num)
+inline void get_jtag_device_idcode(ElaphureLinkRDDIContext *ctx, const int device_num)
 {
-    auto &idcode_list = kContext.get_dap_idcode_list();
+    auto &idcode_list = ctx->get_dap_idcode_list();
     idcode_list.clear();
 
 
@@ -98,20 +98,20 @@ inline void get_jtag_device_idcode(const int device_num)
     }
 
     // send requests
-    memcpy(&(k_shared_memory_ptr->producer_page.data[0]), req_array.data(), req_array.size());
+    memcpy(&(ctx->get_mem()->producer_page.data[0]), req_array.data(), req_array.size());
 
     // start transfer!
-    produce_and_wait_consumer_response(
+    produce_and_wait_consumer_response(ctx->ipc(),
         device_num * 4, // 32byte idcode
         req_array.size());
 
-    if (k_shared_memory_ptr->consumer_page.command_response != DAP_RES_OK) {
+    if (ctx->get_mem()->consumer_page.command_response != DAP_RES_OK) {
         return;
     }
 
     std::vector<uint32_t> idcode_from_device;
     idcode_from_device.resize(device_num);
-    memcpy(idcode_from_device.data(), k_shared_memory_ptr->consumer_page.data, 4 * device_num);
+    memcpy(idcode_from_device.data(), ctx->get_mem()->consumer_page.data, 4 * device_num);
 
     std::vector<uint32_t> ir_length_list;
     uint32_t              irlen;
@@ -180,12 +180,12 @@ inline void get_jtag_device_idcode(const int device_num)
     ir_len_req_array[1] += 4; // command count: 4
 
 
-    memcpy(&(k_shared_memory_ptr->producer_page.data[0]), ir_len_req_array.data(), ir_len_req_array.size());
-    produce_and_wait_consumer_response(
+    memcpy(&(ctx->get_mem()->producer_page.data[0]), ir_len_req_array.data(), ir_len_req_array.size());
+    produce_and_wait_consumer_response(ctx->ipc(),
         0, // nothing to receive
         ir_len_req_array.size());
 
-    if (k_shared_memory_ptr->consumer_page.command_response != DAP_RES_OK) {
+    if (ctx->get_mem()->consumer_page.command_response != DAP_RES_OK) {
         idcode_list.clear();
         return;
     }
@@ -199,6 +199,11 @@ inline void get_jtag_device_idcode(const int device_num)
 
 int rddi_cmsis_dap_probe_jtag_device(const RDDIHandle handle, int *noOfDAPs)
 {
+    ElaphureLinkRDDIContext *ctx = to_rddi_ctx(handle);
+    if (ctx == nullptr) {
+        return RDDI_INVHANDLE;
+    }
+
     // Some debugger implementations perform JTAG device probing by reading IDCODE.
     // We use a combination of BYPASS and IDCODE for JTAG device probing.
 
@@ -250,24 +255,24 @@ int rddi_cmsis_dap_probe_jtag_device(const RDDIHandle handle, int *noOfDAPs)
 
 
     // set clock
-    int clock = kContext.get_debug_clock();
+    int clock = ctx->get_debug_clock();
     memcpy(&req_array[4], &clock, 4);
 
     // copy to buffer
-    k_shared_memory_ptr->producer_page.data[0] = 0x7F;
-    k_shared_memory_ptr->producer_page.data[1] = command_count;
-    memcpy(&(k_shared_memory_ptr->producer_page.data[2]), req_array.data(), req_array.size());
+    ctx->get_mem()->producer_page.data[0] = 0x7F;
+    ctx->get_mem()->producer_page.data[1] = command_count;
+    memcpy(&(ctx->get_mem()->producer_page.data[2]), req_array.data(), req_array.size());
 
     // start transfer!
-    produce_and_wait_consumer_response(
+    produce_and_wait_consumer_response(ctx->ipc(),
         tdo_length_u8_num, // 1 for DAP_JTAG_Sequence Capture TDO data (192bits --> 24byte)
         2 + req_array.size());
 
-    if (k_shared_memory_ptr->consumer_page.command_response != DAP_RES_OK) {
+    if (ctx->get_mem()->consumer_page.command_response != DAP_RES_OK) {
         return RDDI_INTERNAL_ERROR;
     }
 
-    memcpy(p_tdo_device_info_data, k_shared_memory_ptr->consumer_page.data, tdo_length_u8_num);
+    memcpy(p_tdo_device_info_data, ctx->get_mem()->consumer_page.data, tdo_length_u8_num);
 
 
     int device_count = get_jtag_scan_chain_devices_num(tdo_device_info_data, tdo_length_u32_num);
@@ -279,7 +284,7 @@ int rddi_cmsis_dap_probe_jtag_device(const RDDIHandle handle, int *noOfDAPs)
 
 
     // step2: JTAG blind identification
-    get_jtag_device_idcode(device_count);
+    get_jtag_device_idcode(ctx, device_count);
 
     return RDDI_SUCCESS;
 }
