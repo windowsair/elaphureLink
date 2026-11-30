@@ -29,10 +29,10 @@ jobs:
       run: msbuild elaphureLink.sln -t:restore -p:RestorePackagesConfig=true
 
     - name: Build Debug Version
-      run: msbuild elaphureLink.sln -target:elaphureLinkWpf\elaphureLink_Wpf -m /property:Configuration=Debug
+      run: msbuild elaphureLink.sln -target:elaphureLinkWpf\elaphureLink_Wpf -m /property:Configuration=Debug -p:PlatformToolset=v143
 
     - name: Build Release Version
-      run: msbuild elaphureLink.sln -target:elaphureLinkWpf\elaphureLink_Wpf -m /property:Configuration=Release
+      run: msbuild elaphureLink.sln -target:elaphureLinkWpf\elaphureLink_Wpf -m /property:Configuration=Release -p:PlatformToolset=v143
 
     - name: Prepare artifacts
       run: rm bin\* -vb -Recurse -Force -Include *.exp, *.idb, *.ilk, *.iobj, *.ipdb, *.lastbuildstate, *.lib, *.obj, *.res, *.tlog
