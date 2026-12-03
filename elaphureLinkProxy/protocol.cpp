@@ -1,4 +1,4 @@
-﻿/**
+/**
  * @file protocol.cpp
  * @author windowsair (msdn_01@sina.com)
  * @brief elaphureLink protocol process
@@ -269,7 +269,10 @@ void SocketClient::do_data_process()
                 }
 
                 case ID_DAP_ResetTarget: {
+                    int status = *(p + 1);
                     p += 3;
+
+                    set_consumer_status(ipc_, status == 0 ? DAP_RES_OK : DAP_RES_ERROR);
                     break;
                 }
                 case ID_DAP_SWJ_Pins: {
