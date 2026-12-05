@@ -8,6 +8,11 @@
  */
 #include "pch.h"
 
+#include <array>
+#include <cstring>
+#include <deque>
+#include <vector>
+
 #include "SocketClient.hpp"
 #include "protocol.hpp"
 
@@ -136,10 +141,216 @@ void SocketClient::get_device_info()
     memcpy(&(ipc_.shared_memory->info_page.capabilities), &info_res_buffer[2], len);
 
 
-    // Ready to receive data of RDDI
+    ipc_.shared_memory->info_page.is_vendor_scope           = false;
+    ipc_.shared_memory->info_page.vendor_outstanding_window = 1;
+    ipc_.shared_memory->info_page.vendor_control_request    = 0;
+    ResetEvent(ipc_.producer_event);
     ipc_.shared_memory->info_page.is_proxy_ready = 1;
     notify_connection_status(true, "connect succeeded");
     return do_data_process();
+}
+
+bool SocketClient::do_vendor_scope_control_transaction(uint32_t command_type)
+{
+    auto fail = [this](const char *message) {
+        ipc_.shared_memory->consumer_page.data_len = 0;
+        set_consumer_status(ipc_, 0xFF);
+        clear_vendor_control_request(ipc_);
+        SetEvent(ipc_.consumer_event);
+        set_running_status(false, message);
+        close();
+        return false;
+    };
+
+    if (get_vendor_control_request(ipc_) != command_type) {
+        return fail("unexpected vendor control request");
+    }
+
+    const uint32_t request_len = ipc_.shared_memory->producer_page.data_len;
+    if (request_len < EL_VENDOR_COMMAND_HEADER_SIZE || request_len > EL_ASYNC_BUFFER_DATA_SIZE) {
+        return fail("invalid vendor control request");
+    }
+
+    std::vector<uint8_t> request(request_len);
+    memcpy(request.data(), ipc_.shared_memory->producer_page.data, request_len);
+
+    asio::error_code ec;
+    asio::write(get_socket(), asio::buffer(request), ec);
+    if (ec) {
+        return fail(ec.message().c_str());
+    }
+
+    uint8_t header[EL_VENDOR_COMMAND_HEADER_SIZE];
+    asio::read(get_socket(), asio::buffer(header, sizeof(header)), asio::transfer_all(), ec);
+    if (ec) {
+        return fail(ec.message().c_str());
+    }
+
+    const uint16_t payload_len = ((uint16_t)header[2] << 8) | header[3];
+    if (payload_len > EL_ASYNC_BUFFER_DATA_SIZE - EL_VENDOR_COMMAND_HEADER_SIZE) {
+        return fail("vendor control response too long");
+    }
+
+    std::vector<uint8_t> response(EL_VENDOR_COMMAND_HEADER_SIZE + payload_len);
+    memcpy(response.data(), header, EL_VENDOR_COMMAND_HEADER_SIZE);
+
+    if (payload_len) {
+        asio::read(get_socket(),
+                   asio::buffer(response.data() + EL_VENDOR_COMMAND_HEADER_SIZE, payload_len),
+                   asio::transfer_all(),
+                   ec);
+        if (ec) {
+            return fail(ec.message().c_str());
+        }
+    }
+
+    ipc_.shared_memory->consumer_page.data_len = (uint32_t)response.size();
+    memcpy(ipc_.shared_memory->consumer_page.data, response.data(), response.size());
+    set_consumer_status(ipc_, response[1]);
+
+    clear_vendor_control_request(ipc_);
+    SetEvent(ipc_.consumer_event);
+
+    if (command_type == EL_VENDOR_CMD_VENDOR_SCOPE_EXIT) {
+        set_vendor_scope_status(ipc_, false);
+    }
+
+    return true;
+}
+
+bool SocketClient::do_vendor_session()
+{
+    auto fail = [this](const char *message) {
+        set_running_status(false, message);
+        close();
+        return false;
+    };
+
+    auto forward_vendor_response = [this](const uint8_t *frame, size_t frame_len) {
+        if (frame_len < EL_VENDOR_COMMAND_HEADER_SIZE ||
+            frame_len > EL_ASYNC_BUFFER_DATA_SIZE)
+            return false;
+
+        uint32_t                     idx;
+        struct async_memory_context *mem_ctx;
+        if (get_next_async_buffer(ipc_, RESPONSE_PRODUCER, &idx, &mem_ctx, 1000) !=
+            ASYNC_BUFFER_OK)
+            return false;
+
+        mem_ctx->length = (int32_t)frame_len;
+        memcpy(mem_ctx->data, frame, frame_len);
+        set_async_buffer_status(ipc_, RESPONSE_PRODUCER, BUFFER_IN_USE, idx);
+        return true;
+    };
+
+    int  in_flight      = 0;
+    bool exit_requested = false;
+
+    while (is_running_ && is_in_vendor_scope(ipc_)) {
+        const uint32_t control = get_vendor_control_request(ipc_);
+        if (control == EL_VENDOR_CMD_VENDOR_SCOPE_EXIT) {
+            exit_requested = true;
+        } else if (control) {
+            return fail("unexpected vendor control request");
+        }
+
+        if (!exit_requested) {
+            uint32_t window = get_vendor_outstanding_window(ipc_);
+            if (window < 1)
+                window = 1;
+            if (window > EL_VENDOR_HOST_MAX_OUTSTANDING)
+                window = EL_VENDOR_HOST_MAX_OUTSTANDING;
+
+            // Try to send new request
+            while (in_flight < (int)window) {
+                uint32_t                     idx;
+                struct async_memory_context *mem_ctx;
+                const auto                   result =
+                    get_next_async_buffer(ipc_, COMMAND_CONSUMER, &idx, &mem_ctx, 0);
+                if (result == ASYNC_BUFFER_TIMEOUT)
+                    break;
+                if (result != ASYNC_BUFFER_OK)
+                    return fail("vendor command ring closed");
+
+                if (mem_ctx->length < EL_VENDOR_COMMAND_HEADER_SIZE ||
+                    mem_ctx->length > EL_ASYNC_BUFFER_DATA_SIZE ||
+                    mem_ctx->data[0] != EL_VENDOR_COMMAND_PREFIX) {
+                    set_async_buffer_status(ipc_, COMMAND_CONSUMER, BUFFER_IDLE, idx);
+                    return fail("invalid vendor command");
+                }
+
+                asio::error_code ec;
+                asio::write(get_socket(), asio::buffer(mem_ctx->data, mem_ctx->length), ec);
+                set_async_buffer_status(ipc_, COMMAND_CONSUMER, BUFFER_IDLE, idx);
+                if (ec)
+                    return fail(ec.message().c_str());
+
+                in_flight++;
+            }
+        }
+
+        if (exit_requested && in_flight == 0) {
+            return do_vendor_scope_control_transaction(EL_VENDOR_CMD_VENDOR_SCOPE_EXIT);
+        }
+
+        // Try to get any pending/done response
+        if (in_flight > 0) {
+            asio::error_code ec;
+            uint8_t          header[EL_VENDOR_COMMAND_HEADER_SIZE];
+            asio::read(get_socket(), asio::buffer(header, sizeof(header)), asio::transfer_all(), ec);
+            if (ec) {
+                return fail(ec.message().c_str());
+            }
+
+            const uint16_t payload_len = ((uint16_t)header[2] << 8) | header[3];
+            if (payload_len > EL_ASYNC_BUFFER_DATA_SIZE - EL_VENDOR_COMMAND_HEADER_SIZE) {
+                return fail("invalid vendor response");
+            }
+
+            std::vector<uint8_t> frame(EL_VENDOR_COMMAND_HEADER_SIZE + payload_len);
+            memcpy(frame.data(), header, EL_VENDOR_COMMAND_HEADER_SIZE);
+
+            if (payload_len) {
+                asio::read(get_socket(),
+                           asio::buffer(frame.data() + EL_VENDOR_COMMAND_HEADER_SIZE, payload_len),
+                           asio::transfer_all(),
+                           ec);
+                if (ec) {
+                    return fail(ec.message().c_str());
+                }
+            }
+
+            if (!forward_vendor_response(frame.data(), frame.size())) {
+                return fail("vendor response ring closed");
+            }
+
+            if (frame[1] != EL_VENDOR_STATUS_PENDING) {
+                in_flight--;
+            }
+
+            continue;
+        }
+
+        // No command is in flight. Try to get a new request.
+        const DWORD wait_result =
+            WaitForSingleObject(ipc_.async_events.command_consumer_event, INFINITE);
+        if (!is_running_)
+            return false;
+        if (wait_result == WAIT_FAILED)
+            return fail("waiting for vendor command failed");
+        if (wait_result != WAIT_OBJECT_0)
+            return fail("unexpected vendor command wait result");
+
+        continue;
+
+    }
+
+    if (is_running_) {
+        set_running_status(false, "vendor scope closed unexpectedly");
+        close();
+    }
+
+    return false;
 }
 
 void SocketClient::do_data_process()
@@ -148,12 +359,62 @@ void SocketClient::do_data_process()
     std::array<uint8_t, 1500> res_buffer;
     int                       data_len;
 
+    auto handle_vendor_control = [this](bool &has_vendor_control) {
+        has_vendor_control = false;
+
+        auto control = get_vendor_control_request(ipc_);
+        if (!control)
+            return true;
+
+        has_vendor_control = true;
+        if (control != EL_VENDOR_CMD_VENDOR_SCOPE_ENTER) {
+            set_running_status(false, "Unexpected vendor control request");
+            close();
+            return false;
+        }
+
+        return do_vendor_scope_control_transaction(control);
+    };
+
+    DWORD socket_timeout_ms = 60000;
+    setsockopt(get_socket().native_handle(), SOL_SOCKET, SO_RCVTIMEO, (const char *)&socket_timeout_ms, sizeof(socket_timeout_ms));
+    setsockopt(get_socket().native_handle(), SOL_SOCKET, SO_SNDTIMEO, (const char *)&socket_timeout_ms, sizeof(socket_timeout_ms));
+
     for (;;) {
-        // step1: send request
-        WaitForSingleObject(ipc_.producer_event, INFINITE);
+        if (!is_running_) {
+            return;
+        }
+
+        // vendor scope process
+        if (is_in_vendor_scope(ipc_)) {
+            if (!do_vendor_session()) {
+                return; // has error
+            }
+            continue;
+        }
+
+        const DWORD wait_result = WaitForSingleObject(ipc_.producer_event, INFINITE);
         if (!is_running_) {
             return; // socket close
         }
+
+        if (wait_result == WAIT_FAILED) {
+            set_running_status(false, "Waiting for producer event failed");
+            close();
+            return;
+        }
+
+        bool has_vendor_control;
+        if (!handle_vendor_control(has_vendor_control))
+            return;
+        if (has_vendor_control || is_in_vendor_scope(ipc_))
+            continue;
+
+        // A control transaction uses the synchronous page while the ring is
+        // inactive. Ignore any stale producer wake-up left by such a
+        // transaction instead of sending the control frame as a DAP request.
+        if (ipc_.shared_memory->producer_page.command_count == 0)
+            continue;
 
         asio::write(get_socket(),
                     asio::buffer(&(ipc_.shared_memory->producer_page.data), ipc_.shared_memory->producer_page.data_len),
@@ -327,6 +588,16 @@ void SocketClient::do_data_process()
                     p += 2;
                     break;
                 }
+                case EL_VENDOR_COMMAND_PREFIX: {
+                    // Vendor command response on the sync channel. Currently
+                    // no vendor command is issued on this channel, but keep
+                    // the parser tolerant instead of dropping the connection.
+                    int status = *(p + 1);
+                    p += 2;
+
+                    set_consumer_status(ipc_, status == 0 ? DAP_RES_OK : DAP_RES_ERROR);
+                    break;
+                }
                 default:
                     close();
                     return;
@@ -339,9 +610,6 @@ void SocketClient::do_data_process()
         if (out_flag) {
             // set out_command invalid
         }
-
-
-
 
         // step4: notify
         SetEvent(ipc_.consumer_event);

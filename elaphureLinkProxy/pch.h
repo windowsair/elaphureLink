@@ -6,6 +6,7 @@
 #include "proxy_export.hpp"
 #include "ipc_common.hpp"
 #include "dap.hpp"
+#include "el_command.h"
 
 extern bool k_is_proxy_init;
 

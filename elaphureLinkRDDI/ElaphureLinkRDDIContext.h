@@ -11,13 +11,15 @@
 #include "pch.h"
 
 #include <cstdint>
+#include <atomic>
 #include <string>
 #include <vector>
 
 class ElaphureLinkRDDIContext
 {
     public:
-    ElaphureLinkRDDIContext() : shared_memory_handle_(nullptr)
+    ElaphureLinkRDDIContext()
+        : shared_memory_handle_(nullptr), async_ipc_available_(false)
     {
         rddi_handle_ = -1; // invalid handle
 
@@ -85,10 +87,34 @@ class ElaphureLinkRDDIContext
         return shared_memory_handle_;
     }
 
+    void set_async_ipc_available(bool val)
+    {
+        async_ipc_available_ = val;
+    }
+
+    auto async_ipc_available()
+    {
+        return async_ipc_available_;
+    }
+
+    auto &vendor_outstanding()
+    {
+        return vendor_outstanding_;
+    }
+
+    auto &vendor_failed()
+    {
+        return vendor_failed_;
+    }
+
     private:
     // ipc
-    el_ipc_context  ipc_;
-    HANDLE          shared_memory_handle_;
+    el_ipc_context ipc_;
+    HANDLE         shared_memory_handle_;
+    bool           async_ipc_available_;
+    // vendor async session state
+    std::atomic<uint32_t> vendor_outstanding_{ 0 };
+    std::atomic<bool>     vendor_failed_{ false };
 
     private:
     RDDIHandle rddi_handle_;

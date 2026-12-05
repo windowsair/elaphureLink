@@ -71,6 +71,7 @@ static_assert(sizeof(int) == sizeof(size_t), "Wrong architecture");
 #define RDDI_EXTERNAL_CMD_FAILED 0x006E
 #define RDDI_LICENSE_FAILED      0x0070
 #define RDDI_LICENSE_WARNING     0x8070
+#define RDDI_TIMEOUT             0x71
 #define RDDI_MAX_ERR             0xFFFF
 #endif
 

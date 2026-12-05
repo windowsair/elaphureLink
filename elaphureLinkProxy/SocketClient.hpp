@@ -1,6 +1,12 @@
-﻿#pragma once
+#pragma once
+#ifndef _SOCKET_CLIENT_HPP_
+#define _SOCKET_CLIENT_HPP_
+
+#include <atomic>
 #include <iostream>
 #include <mutex>
+#include <thread>
+#include <vector>
 #include <condition_variable>
 
 #include <sdkddkver.h>
@@ -25,9 +31,18 @@ class SocketClient
 
     ~SocketClient()
     {
-        // FIXME: access violation
+        is_running_ = false;
+        if (k_is_proxy_init) {
+            async_close_notify(ipc_);
+            SetEvent(ipc_.producer_event);
+            SetEvent(ipc_.consumer_event);
+        }
 
-        // ~thread() require to join or detach
+        if (socket_) {
+            asio::error_code ec;
+            socket_->close(ec);
+        }
+
         if (main_thread_.joinable()) {
             main_thread_.join();
         }
@@ -54,12 +69,13 @@ class SocketClient
 
     void kill()
     {
-        is_running_ = false;
+        set_running_status(false, "Kill");
         if (k_is_proxy_init) {
             ipc_.shared_memory->info_page.is_proxy_ready       = 0;
             ipc_.shared_memory->consumer_page.command_response = 0xFFFFFFFF; // invalid value
             SetEvent(ipc_.producer_event);                                       // wake up
             SetEvent(ipc_.consumer_event);
+            async_close_notify(ipc_);
         }
 
         socket_.get()->close();
@@ -123,6 +139,8 @@ class SocketClient
 
     void set_running_status(bool status, const std::string msg)
     {
+        if (is_running_ == status)
+            return;
         is_running_ = status;
         if (status) {
             if (connect_callback_) {
@@ -148,12 +166,13 @@ class SocketClient
     private:
     void close()
     {
-        is_running_ = false;
+        set_running_status(false, "close");
         if (k_is_proxy_init) {
             ipc_.shared_memory->info_page.is_proxy_ready       = 0;
             ipc_.shared_memory->consumer_page.command_response = 0xFFFFFFFF; // invalid value
             SetEvent(ipc_.producer_event);                                       // wake up
             SetEvent(ipc_.consumer_event);
+            async_close_notify(ipc_);
         }
 
         asio::post(get_io_context(),
@@ -189,6 +208,10 @@ class SocketClient
     void get_device_info();
     void do_data_process();
 
+    // vendor scope
+    bool do_vendor_scope_control_transaction(uint32_t command_type);
+    bool do_vendor_session();
+
     void notify_connection_status(bool status, const std::string msg)
     {
         is_running_post_done_ = true;
@@ -199,7 +222,7 @@ class SocketClient
 
     private:
     el_ipc_context         &ipc_;
-    bool                    is_running_;
+    std::atomic<bool>       is_running_;
     bool                    is_running_post_done_;
     std::mutex              running_status_mutex_;
     std::condition_variable running_cv_;
@@ -214,3 +237,4 @@ class SocketClient
     onSocketConnectCallbackType    connect_callback_;
     onSocketDisconnectCallbackType disconnect_callback_;
 };
+#endif
