@@ -619,4 +619,25 @@ RDDI_FUNC int el_outstanding_configure(const RDDIHandle handle, uint16_t request
 RDDI_FUNC int el_vendor_scope_enter(const RDDIHandle handle);
 RDDI_FUNC int el_vendor_scope_exit(const RDDIHandle handle);
 
+RDDI_FUNC int el_flash_syscall_exec(const RDDIHandle handle, uint32_t r0,
+                                    uint32_t r1, uint32_t r2, uint32_t r3,
+                                    uint32_t pc, uint32_t sb, uint32_t sp,
+                                    uint32_t lr);
+RDDI_FUNC int el_flash_program_page(const RDDIHandle handle, uint8_t is_last_chunk,
+									uint32_t addr, uint32_t flash_size,
+									uint32_t length, void *data);
+RDDI_FUNC int el_flash_erase_sector(const RDDIHandle handle, uint32_t addr, uint32_t size);
+RDDI_FUNC int el_flash_algorithm_load(const RDDIHandle handle,
+                                      uint32_t         algorithm_addr,
+                                      uint32_t         break_pointer_addr,
+                                      uint32_t         stack_pointer_addr,
+                                      uint32_t         static_base_addr,
+                                      uint32_t         program_page_addr,
+                                      uint32_t         blank_check_addr,
+                                      uint32_t         erase_sector_addr,
+                                      uint32_t         ram_buffer_addr,
+                                      uint8_t          val_empty,
+                                      const void      *data,
+                                      int              length);
+
 #endif

@@ -202,7 +202,7 @@ RDDI_FUNC int DAP_ReadReg(const RDDIHandle handle, const int DAP_ID, const int r
     memcpy(&(ctx->get_mem()->producer_page.data), res_array.data(), res_array.size());
 
     produce_and_wait_consumer_response(ctx->ipc(),
-        1, res_array.size());
+                                       1, res_array.size());
 
     if (ctx->get_mem()->consumer_page.command_response != DAP_RES_OK
         || ctx->get_mem()->consumer_page.data_len != 4) {
@@ -248,7 +248,7 @@ RDDI_FUNC int DAP_WriteReg(const RDDIHandle handle, const int DAP_ID, const int 
 
         memcpy(&(ctx->get_mem()->producer_page.data), res_array.data(), res_array.size());
         produce_and_wait_consumer_response(ctx->ipc(),
-            1, res_array.size()); // 1: transfer count
+                                           1, res_array.size()); // 1: transfer count
 
         if (ctx->get_mem()->consumer_page.command_response != DAP_RES_OK) {
             return RDDI_INTERNAL_ERROR;
@@ -272,7 +272,7 @@ RDDI_FUNC int DAP_WriteReg(const RDDIHandle handle, const int DAP_ID, const int 
     memcpy(&(ctx->get_mem()->producer_page.data), res_array.data(), command_length);
 
     produce_and_wait_consumer_response(ctx->ipc(),
-        1, command_length); // 1: transfer count
+                                       1, command_length); // 1: transfer count
 
     if (ctx->get_mem()->consumer_page.command_response != DAP_RES_OK) {
         return RDDI_INTERNAL_ERROR;
@@ -353,7 +353,7 @@ RDDI_FUNC int DAP_RegAccessBlock(const RDDIHandle handle, const int DAP_ID, cons
     auto start_request_and_get_response = [&](int transfer_count, int read_register_command_count) -> int {
         memcpy(&(ctx->get_mem()->producer_page.data), dap_transfer_array.data(), dap_transfer_array.size());
         produce_and_wait_consumer_response(ctx->ipc(),
-            transfer_count, dap_transfer_array.size());
+                                           transfer_count, dap_transfer_array.size());
 
         if (ctx->get_mem()->consumer_page.command_response == DAP_RES_FAULT) {
             return RDDI_DAP_DP_STICKY_ERR;
@@ -637,7 +637,7 @@ RDDI_FUNC int DAP_RegReadRepeat(const RDDIHandle handle, const int DAP_ID, const
     memcpy(&(ctx->get_mem()->producer_page.data), req_array.data(), req_array.size());
 
     produce_and_wait_consumer_response(ctx->ipc(),
-        numRepeats, req_array.size());
+                                       numRepeats, req_array.size());
 
     if (ctx->get_mem()->consumer_page.command_response != DAP_RES_OK
         || ctx->get_mem()->consumer_page.data_len != numRepeats * 4) {
@@ -919,8 +919,8 @@ RDDI_FUNC int CMSIS_DAP_DetectNumberOfDAPs(const RDDIHandle handle, int *noOfDAP
 
     // start transfer!
     produce_and_wait_consumer_response(ctx->ipc(),
-        1, // 1 for DAP_Transfer
-        2 + req_array_len);
+                                       1, // 1 for DAP_Transfer
+                                       2 + req_array_len);
 
     // read response data
     if (ctx->get_mem()->consumer_page.command_response != DAP_RES_OK) {
@@ -948,8 +948,8 @@ RDDI_FUNC int CMSIS_DAP_DetectNumberOfDAPs(const RDDIHandle handle, int *noOfDAP
 
 
     produce_and_wait_consumer_response(ctx->ipc(),
-        1, // 1 for DAP_Transfer
-        2 + resend_req_len);
+                                       1, // 1 for DAP_Transfer
+                                       2 + resend_req_len);
 
     // read response
     if (ctx->get_mem()->consumer_page.command_response != DAP_RES_OK) {
@@ -1023,7 +1023,7 @@ RDDI_FUNC int CMSIS_DAP_Commands(const RDDIHandle handle, int num, unsigned char
     memcpy(&(ctx->get_mem()->producer_page.data), command, 1);
 
     produce_and_wait_consumer_response(ctx->ipc(),
-        1, 1);
+                                       1, 1);
 
     if (ctx->get_mem()->consumer_page.command_response != DAP_RES_OK) {
         return RDDI_INTERNAL_ERROR;
@@ -1278,7 +1278,7 @@ RDDI_FUNC int el_vendor_get_capability(const RDDIHandle handle, uint32_t *comman
     struct async_memory_context *mem_ctx;
 
     ret = get_next_async_buffer(ctx->ipc(), RESPONSE_CONSUMER,
-                                     &idx, &mem_ctx, kElVendorControlTimeoutMs);
+                                &idx, &mem_ctx, kElVendorControlTimeoutMs);
     if (ret != ASYNC_BUFFER_OK) {
         return RDDI_TIMEOUT;
     }
@@ -1517,4 +1517,181 @@ RDDI_FUNC int el_vendor_scope_exit(const RDDIHandle handle)
     set_vendor_outstanding_window(ctx->ipc(), EL_VENDOR_OUTSTANDING_DEFAULT_WINDOW);
     set_vendor_scope_status(ctx->ipc(), false);
     return ret;
+}
+
+RDDI_FUNC int el_flash_syscall_exec(const RDDIHandle handle, uint32_t r0,
+                                    uint32_t r1, uint32_t r2, uint32_t r3,
+                                    uint32_t pc, uint32_t sb, uint32_t sp,
+                                    uint32_t lr)
+{
+    ElaphureLinkRDDIContext *ctx = to_rddi_ctx(handle);
+
+    int ret = el_check_vendor_command_handle(handle);
+    if (ret != RDDI_SUCCESS)
+        return ret;
+
+    std::array<uint8_t, 4 + 4 * 8> req = {
+        EL_VENDOR_COMMAND_PREFIX,
+        EL_VENDOR_CMD_FLASHOS_EXECUTE,
+        0x00,
+        0x20,
+    };
+
+    memcpy(req.data() + 4, &r0, sizeof(uint32_t));
+    memcpy(req.data() + 8, &r1, sizeof(uint32_t));
+    memcpy(req.data() + 12, &r2, sizeof(uint32_t));
+    memcpy(req.data() + 16, &r3, sizeof(uint32_t));
+    memcpy(req.data() + 20, &pc, sizeof(uint32_t));
+    memcpy(req.data() + 24, &sb, sizeof(uint32_t));
+    memcpy(req.data() + 28, &sp, sizeof(uint32_t));
+    memcpy(req.data() + 32, &lr, sizeof(uint32_t));
+
+    return el_async_command_submit(ctx, req.data(), (int)req.size());
+}
+
+RDDI_FUNC int el_flash_program_page(const RDDIHandle handle,
+                                    uint8_t          is_last_chunk,
+                                    uint32_t         addr,
+                                    uint32_t         flash_size,
+                                    uint32_t         length,
+                                    void            *data)
+{
+    ElaphureLinkRDDIContext *ctx = to_rddi_ctx(handle);
+
+    int ret = el_check_vendor_command_handle(handle);
+    if (ret != RDDI_SUCCESS)
+        return ret;
+
+    if (length > 0 && data == nullptr)
+        return RDDI_BADARG;
+
+    const size_t header_len = is_last_chunk ? 4 + 1 + 4 * 2 : 4 + 1;
+    if ((size_t)length > EL_ASYNC_BUFFER_DATA_SIZE - header_len)
+        return RDDI_INTERNAL_ERROR;
+
+    std::vector<uint8_t> req(header_len + (size_t)length, 0);
+    req[0] = EL_VENDOR_COMMAND_PREFIX;
+    req[1] = EL_VENDOR_CMD_FLASHOS_PROGRAM_PAGE;
+
+    const size_t payload_len = header_len - 4 + (size_t)length;
+    req[2] = (uint8_t)(payload_len >> 8);
+    req[3] = (uint8_t)(payload_len & 0xFF);
+
+    if (is_last_chunk) {
+        req[4] = EL_VENDOR_PROGRAM_PAGE_LAST_DATA;
+        memcpy(req.data() + 5, &addr, sizeof(addr));
+        memcpy(req.data() + 9, &flash_size, sizeof(flash_size));
+    }
+
+    if (length > 0) {
+        memcpy(req.data() + header_len, data, length);
+    }
+
+    return el_async_command_submit(ctx, req.data(), (int)req.size());
+}
+
+RDDI_FUNC int el_flash_erase_sector(const RDDIHandle handle, uint32_t addr, uint32_t size)
+{
+    ElaphureLinkRDDIContext *ctx = to_rddi_ctx(handle);
+
+    int ret = el_check_vendor_command_handle(handle);
+    if (ret != RDDI_SUCCESS)
+        return ret;
+
+    constexpr int            len = 4 + 2 * sizeof(uint32_t);
+    std::array<uint8_t, len> req = {
+        EL_VENDOR_COMMAND_PREFIX,
+        EL_VENDOR_CMD_FLASHOS_ERASE_SECTOR,
+        0x00,
+        0x08,
+    };
+
+    memcpy(&req[4], &addr, 4);
+    memcpy(&req[8], &size, 4);
+
+    return el_async_command_submit(ctx, req.data(), (int)req.size());
+}
+
+RDDI_FUNC int el_flash_algorithm_load(const RDDIHandle handle,
+                                      uint32_t         algorithm_addr,
+                                      uint32_t         break_pointer_addr,
+                                      uint32_t         stack_pointer_addr,
+                                      uint32_t         static_base_addr,
+                                      uint32_t         program_page_addr,
+                                      uint32_t         blank_check_addr,
+                                      uint32_t         erase_sector_addr,
+                                      uint32_t         ram_buffer_addr,
+                                      uint8_t          val_empty,
+                                      const void      *data,
+                                      int              length)
+{
+    ElaphureLinkRDDIContext *ctx = to_rddi_ctx(handle);
+
+    int ret = el_check_vendor_command_handle(handle);
+    if (ret != RDDI_SUCCESS)
+        return ret;
+
+    if (length <= 0)
+        return RDDI_INTERNAL_ERROR;
+
+    constexpr size_t first_header_len = 4 + 4 + 4 + sizeof(el_vendor_flashos_description_t);
+    constexpr size_t next_header_len  = 4 + 4 + 4;
+
+    size_t offset = 0;
+    while (offset < length) {
+        const bool   first      = (offset == 0);
+        const size_t header_len = first ? first_header_len : next_header_len;
+
+        size_t       chunk     = (size_t)length - offset;
+        const size_t max_chunk = EL_ASYNC_BUFFER_DATA_SIZE - header_len;
+        if (chunk > max_chunk)
+            chunk = max_chunk;
+        if (chunk == 0)
+            return RDDI_INTERNAL_ERROR;
+
+        const bool last = (offset + chunk) == (size_t)length;
+
+        std::vector<uint8_t> req(header_len + chunk, 0);
+        req[0] = EL_VENDOR_COMMAND_PREFIX;
+        req[1] = EL_VENDOR_CMD_FLASHOS_LOAD_ALGORITHM;
+
+        const uint16_t payload_len = (uint16_t)(header_len - 4 + chunk);
+        const uint16_t be_len      = el_htons(payload_len);
+        memcpy(&req[2], &be_len, sizeof(be_len));
+
+        req[4] = 0;
+        if (first)
+            req[4] |= EL_VENDOR_LOAD_ALGORITHM_DESCRIPTION_PRESENT;
+        if (last)
+            req[4] |= EL_VENDOR_LOAD_ALGORITHM_LAST_DATA;
+
+        const uint32_t load_address = algorithm_addr + (uint32_t)offset;
+        memcpy(&req[8], &load_address, sizeof(load_address));
+
+        size_t pos = 12;
+        if (first) {
+            el_vendor_flashos_description_t desc = {};
+            desc.break_pointer_address           = break_pointer_addr;
+            desc.stack_pointer_value             = stack_pointer_addr;
+            desc.static_base_value               = static_base_addr;
+            desc.program_page_address            = program_page_addr;
+            desc.blank_check_address             = blank_check_addr;
+            desc.erase_sector_address            = erase_sector_addr;
+            desc.ram_buffer_save_address         = ram_buffer_addr;
+            desc.value_empty                     = val_empty;
+
+            memcpy(&req[pos], &desc, sizeof(desc));
+            pos += sizeof(desc);
+        }
+
+        memcpy(&req[pos], (const uint8_t *)data + offset, chunk);
+
+        ret = el_async_command_submit(ctx, req.data(), (int)req.size());
+        if (ret != RDDI_SUCCESS)
+            return ret;
+
+        offset += chunk;
+    }
+
+    return RDDI_SUCCESS;
 }
