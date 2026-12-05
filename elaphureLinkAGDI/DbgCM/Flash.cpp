@@ -1,4 +1,4 @@
-/**************************************************************************/ /**
+﻿/**************************************************************************/ /**
  *           Cortex-M Middle/Upper layer Debug driver Template for µVision
  *
  * @version  V1.1.8
@@ -36,6 +36,8 @@
 #include "ELF.h"
 #include "Flash.h"
 #include "Debug.h"
+#include "rddi_dll.hpp"
+#include "el_command.h"
 
 #if DBGCM_DBG_DESCRIPTION
 #include "PDSCDebug.h"
@@ -49,6 +51,11 @@
 #include "DSMonitor.h"
 #endif //
 
+#include <thread>
+#include <future>
+#include <mutex>
+#include <atomic>
+#include <vector>
 
 static const char ErrTitle[] = "Debugger - Cortex-M Error";
 
@@ -83,6 +90,247 @@ static BYTE Buffer[0x10000];
 //================================================================
 
 static OIL oil; // Progress-Bar data
+
+static void SetHex8(DWORD val);
+static void UpdatePos(int nPercent);
+static int  EraseAll(void);
+static int  WriteAll(void);
+static void InitProgress(char *pText);
+static void StopProgress(void);
+
+// Progress tracking for the async flash operations
+static std::mutex                           k_async_progress_mutex;
+static std::vector<std::pair<DWORD, DWORD>> k_async_progress; // (address, size)
+static std::atomic<bool>                    k_async_worker_done{ false };
+static std::atomic<bool>                    k_async_cancel{ false };
+static std::atomic<int>                     k_async_execute_outstanding{ 0 };
+static std::atomic<int>                     k_async_result_flags{ 0 };
+static bool                                 k_async_mode = false;
+
+static void AsyncProgressReset(void)
+{
+    std::lock_guard<std::mutex> lk(k_async_progress_mutex);
+    k_async_progress.clear();
+    k_async_worker_done         = false;
+    k_async_cancel              = false;
+    k_async_execute_outstanding = 0;
+    k_async_result_flags        = 0;
+}
+
+static void AsyncProgressPush(DWORD addr, DWORD size)
+{
+    std::lock_guard<std::mutex> lk(k_async_progress_mutex);
+    k_async_progress.emplace_back(addr, size);
+}
+
+static bool AsyncProgressGet(size_t i, DWORD *addr, DWORD *size)
+{
+    std::lock_guard<std::mutex> lk(k_async_progress_mutex);
+    if (i >= k_async_progress.size())
+        return false;
+    *addr = k_async_progress[i].first;
+    *size = k_async_progress[i].second;
+    return true;
+}
+
+static size_t AsyncProgressCount(void)
+{
+    std::lock_guard<std::mutex> lk(k_async_progress_mutex);
+    return k_async_progress.size();
+}
+
+/*
+ *  Handle one async response data received during erase/program.
+ *    Parameter:      res:      response data
+ *                    res_len:  response data length
+ *                    command:  command type that counts towards the progress
+ *                    pCount:   in/out, number of matching responses so far
+ *                    pDoneSize: in/out, total erased/programmed size so far
+ *    Return Value:   0 - OK,  1 - the device reported an error
+ */
+static int AsyncHandleResponse(const char *res,
+                               int         res_len,
+                               int         command,
+                               int        *pCount,
+                               int        *pDoneSize)
+{
+    if (res_len < 2) {
+        return 0;
+    }
+
+    const uint8_t status = (uint8_t)res[1];
+    if (status != EL_VENDOR_STATUS_OK && status != EL_VENDOR_STATUS_PENDING) {
+        return (1);
+    }
+
+    // Init/UnInit submit EL_VENDOR_CMD_FLASHOS_EXECUTE commands. Their responses
+    // do not contribute to erase/program progress, but their final responses
+    // (especially UnInit) must retire before leaving the scope.
+    if (res_len >= 5 && (uint8_t)res[4] == EL_VENDOR_CMD_FLASHOS_EXECUTE) {
+        if (status != EL_VENDOR_STATUS_PENDING && k_async_execute_outstanding > 0) {
+            k_async_execute_outstanding--;
+        }
+        return (0);
+    }
+
+    // Maybe invalid response
+    if (res_len < 5 || (uint8_t)res[4] != command) {
+        return (0);
+    }
+
+    if (status == EL_VENDOR_STATUS_PENDING) {
+        return (0);
+    }
+
+    DWORD addr, size;
+    if (AsyncProgressGet(*pCount, &addr, &size)) {
+        *pDoneSize += size;
+        SetHex8(addr);
+        UpdatePos(100 * *pDoneSize / TotalCount);
+    }
+
+    (*pCount)++;
+    return (0);
+}
+
+static int VendorScopeEnter(void)
+{
+    if (rddi::el_vendor_scope_enter) {
+        return rddi::el_vendor_scope_enter(rddi::k_rddi_handle);
+    }
+
+    return RDDI_INTERNAL_ERROR;
+}
+
+static int VendorScopeExit(void)
+{
+    if (rddi::el_vendor_scope_exit) {
+        return rddi::el_vendor_scope_exit(rddi::k_rddi_handle);
+    }
+
+    return RDDI_INTERNAL_ERROR;
+}
+
+static int VendorSessionStart(uint32_t required_commands)
+{
+    int ret = VendorScopeEnter();
+    if (ret) {
+        return ret;
+    }
+
+    uint32_t present_commands = 0;
+    if (rddi::el_vendor_get_capability) {
+        ret = rddi::el_vendor_get_capability(rddi::k_rddi_handle, &present_commands);
+    } else {
+        ret = RDDI_INTERNAL_ERROR;
+    }
+
+    if (!ret && (present_commands & required_commands) != required_commands) {
+        ret = RDDI_INTERNAL_ERROR;
+    }
+
+    // Outstanding confiure is optional.
+    if (!ret && (present_commands & (1UL << EL_VENDOR_CMD_OUTSTANDING_CONFIGURE))
+        && rddi::el_outstanding_configure) {
+        uint16_t current = EL_VENDOR_OUTSTANDING_DEFAULT_WINDOW;
+        uint16_t maximum = EL_VENDOR_OUTSTANDING_DEFAULT_WINDOW;
+        ret              = rddi::el_outstanding_configure(rddi::k_rddi_handle,
+                                                          EL_VENDOR_HOST_MAX_OUTSTANDING,
+                                                          &current,
+                                                          &maximum);
+        if (ret == RDDI_FAILED) {
+            ret = RDDI_SUCCESS;
+        }
+    }
+
+    if (ret) {
+        VendorScopeExit();
+        return ret;
+    }
+    return RDDI_SUCCESS;
+}
+
+static int doAsyncWork(const int cmd_type)
+{
+    int  res_len;
+    int  status, ret;
+    char res[20];
+    int  i           = 0;
+    int  size        = 0;
+    int  deviceError = 0;
+
+    AsyncProgressReset();
+    k_async_mode = true;
+
+    const uint32_t required_commands = (1UL << EL_VENDOR_CMD_CAPABILITY)
+                                       | (1UL << EL_VENDOR_CMD_VENDOR_SCOPE_ENTER)
+                                       | (1UL << EL_VENDOR_CMD_VENDOR_SCOPE_EXIT)
+                                       | (1UL << EL_VENDOR_CMD_FLASHOS_LOAD_ALGORITHM)
+                                       | (1UL << EL_VENDOR_CMD_FLASHOS_EXECUTE)
+                                       | (1UL << cmd_type);
+    status = VendorSessionStart(required_commands);
+    if (status) {
+        k_async_mode = false;
+        OutError(status);
+        return (1);
+    }
+
+    std::future<int> result = std::async(std::launch::async, [cmd_type]() {
+        int ret = 0;
+
+        if (cmd_type == EL_VENDOR_CMD_FLASHOS_ERASE_SECTOR)
+            ret = EraseAll();
+        else if (cmd_type == EL_VENDOR_CMD_FLASHOS_PROGRAM_PAGE)
+            ret = WriteAll();
+
+        k_async_worker_done = true;
+        return ret;
+    });
+
+    if (cmd_type == EL_VENDOR_CMD_FLASHOS_ERASE_SECTOR)
+        InitProgress("Erase: ");
+    else if (cmd_type == EL_VENDOR_CMD_FLASHOS_PROGRAM_PAGE)
+        InitProgress("Program: ");
+    UpdatePos(0);
+
+    for (;;) {
+        pio->Notify(UV_DOXEVENTS, (void *)1);
+        status = rddi::el_wait_async_result(rddi::k_rddi_handle, res, sizeof(res), &res_len, 1);
+
+        if (status != RDDI_SUCCESS && status != RDDI_TIMEOUT) {
+            deviceError    = 1;
+            k_async_cancel = true;
+            break;
+        }
+
+        if (status == RDDI_SUCCESS) {
+            deviceError = AsyncHandleResponse(res, res_len, cmd_type, &i, &size);
+            if (deviceError) {
+                k_async_cancel = true;
+                break;
+            }
+        }
+
+        if (k_async_worker_done && i >= (int)AsyncProgressCount()
+            && k_async_execute_outstanding == 0)
+            break;
+    }
+
+    status = result.get();
+    ret    = VendorScopeExit();
+
+    k_async_mode = false;
+    AsyncProgressReset();
+
+    // Invalidate the cached state before any sync access.
+    AP_Invalidate();
+
+    StopProgress();
+
+    if (status || ret || deviceError)
+        return (1);
+    return (0);
+}
 
 static void InitProgress(char *pText)
 {
@@ -227,6 +475,28 @@ int Init(unsigned long adr, unsigned long clk, unsigned long fnc)
     RegARM.A2 = clk;           // R1: Argument 2
     RegARM.A3 = fnc;           // R2: Argument 3
     RegARM.PC = FlashAlg.Init; // PC: Entry Point
+    int ret;
+
+    if (k_async_mode) {
+        if (k_async_cancel) {
+            return (1);
+        }
+
+        k_async_execute_outstanding++;
+        ret = rddi::el_flash_syscall_exec(rddi::k_rddi_handle,
+                                          RegARM.A1,
+                                          RegARM.A2,
+                                          RegARM.A3,
+                                          RegARM.A4,
+                                          RegARM.PC,
+                                          FlashAlg.rSB,
+                                          FlashAlg.rSP,
+                                          FlashAlg.BreakPoint);
+        if (ret) {
+            k_async_execute_outstanding--;
+        }
+        return ret;
+    }
 
     return (ExecuteFunction(3000));
 }
@@ -242,6 +512,27 @@ int UnInit(unsigned long fnc)
 {
     RegARM.A1 = fnc;             // R0: Argument 1
     RegARM.PC = FlashAlg.UnInit; // PC: Entry Point
+    int ret;
+
+    if (k_async_mode) {
+        if (k_async_cancel) {
+            return (1);
+        }
+        k_async_execute_outstanding++;
+        ret = rddi::el_flash_syscall_exec(rddi::k_rddi_handle,
+                                          RegARM.A1,
+                                          RegARM.A2,
+                                          RegARM.A3,
+                                          RegARM.A4,
+                                          RegARM.PC,
+                                          FlashAlg.rSB,
+                                          FlashAlg.rSP,
+                                          FlashAlg.BreakPoint);
+        if (ret) {
+            k_async_execute_outstanding--;
+        }
+        return ret;
+    }
 
     return (ExecuteFunction(3000));
 }
@@ -322,7 +613,6 @@ int EraseSector(unsigned long adr)
     return (ExecuteFunction(FlashDev.toErase));
 }
 
-
 /*
  *  Program Page in Flash Memory
  *    Parameter:      adr:  Page Start Address
@@ -336,6 +626,7 @@ int ProgramPage(unsigned long adr, unsigned long sz, unsigned char *buf)
     unsigned long ba, cnt, n;
     int           status;
     DWORD         rwpage;
+    DWORD         chunk_addr = adr;
 
     ba  = FlashAlg.PrgBuf;
     cnt = (PageSize + 3) & ~0x00000003;
@@ -349,7 +640,23 @@ int ProgramPage(unsigned long adr, unsigned long sz, unsigned char *buf)
             n = cnt & 0xFFFFFFFC;
 
 #if DBGCM_V8M
-        status = WriteBlock(ba, buf, n, BLOCK_SECTYPE_ANY);
+        if (k_async_mode) {
+            if (n > EL_PAGE_FLASH_CHUNK_SIZE)
+                n = EL_PAGE_FLASH_CHUNK_SIZE;
+
+            bool is_last_chunk = (cnt - n) < 4;
+
+            if (k_async_cancel) {
+                return (1);
+            }
+            status = rddi::el_flash_program_page(rddi::k_rddi_handle,
+                                                 is_last_chunk, adr, sz, n, buf);
+            if (!status) {
+                AsyncProgressPush(chunk_addr, n);
+            }
+        } else {
+            status = WriteBlock(ba, buf, n, BLOCK_SECTYPE_ANY);
+        }
         if (status) {
             OutError(status);
             return (1);
@@ -365,6 +672,11 @@ int ProgramPage(unsigned long adr, unsigned long sz, unsigned char *buf)
         ba += n;
         buf += n;
         cnt -= n;
+        chunk_addr += n;
+    }
+
+    if (k_async_mode) {
+        return (0);
     }
 
     RegARM.A1 = adr;                  // R0: Argument 1
@@ -830,28 +1142,51 @@ BOOL LoadFlashAlgorithm(char *fname)
 
 #if DBGCM_V8M
                     // Write the Flash Algorithm to RAM
-                    i      = 0;
-                    m      = szb;
-                    adr    = FlashConf.RAMStart;
-                    status = WriteARMMem(&adr, Buffer, m, BLOCK_SECTYPE_ANY);
-                    if (status) {
-                        OutError(status);
-                        break;
+                    if (k_async_mode) {
+                        if (k_async_cancel) {
+                            break;
+                        }
+                        status = rddi::el_flash_algorithm_load(rddi::k_rddi_handle,
+                                                               FlashConf.RAMStart,
+                                                               FlashAlg.BreakPoint,
+                                                               FlashAlg.rSP,
+                                                               FlashAlg.rSB,
+                                                               FlashAlg.ProgramPage,
+                                                               FlashAlg.BlankCheck,
+                                                               FlashAlg.EraseSector,
+                                                               FlashAlg.PrgBuf,
+                                                               FlashDev.valEmpty,
+                                                               Buffer,
+                                                               szb);
+                        if (status) {
+                            OutError(status);
+                            break;
+                        }
+                    } else {
+                        i      = 0;
+                        m      = szb;
+                        adr    = FlashConf.RAMStart;
+                        status = WriteARMMem(&adr, Buffer, m, BLOCK_SECTYPE_ANY);
+                        if (status) {
+                            OutError(status);
+                            break;
+                        }
+
+                        // Check Downloaded Algorithm
+                        i      = 0;
+                        m      = szb;
+                        adr    = FlashConf.RAMStart;
+                        status = ReadARMMem(&adr, buf, m, BLOCK_SECTYPE_ANY);
+                        if (status) {
+                            OutError(status);
+                            break;
+                        }
+                        if (memcmp(Buffer, buf, szb)) {
+                            txtout("Cannot Write to RAM for Flash Algorithms !");
+                            break;
+                        }
                     }
 
-                    // Check Downloaded Algorithm
-                    i      = 0;
-                    m      = szb;
-                    adr    = FlashConf.RAMStart;
-                    status = ReadARMMem(&adr, buf, m, BLOCK_SECTYPE_ANY);
-                    if (status) {
-                        OutError(status);
-                        break;
-                    }
-                    if (memcmp(Buffer, buf, szb)) {
-                        txtout("Cannot Write to RAM for Flash Algorithms !");
-                        break;
-                    }
 #else  // DBGCM_V8M \
        // Write the Flash Algorithm to RAM
                     i      = 0;
@@ -1151,10 +1486,12 @@ static int EraseFlash(DWORD nAdr, DWORD nMany)
                 nAdr += n;
                 nMany -= n;
                 Counter += n;
-                UpdatePos(100 * Counter / TotalCount);
+                if (!k_async_mode)
+                    UpdatePos(100 * Counter / TotalCount);
             } else {
                 Counter += nMany;
-                UpdatePos(100 * Counter / TotalCount);
+                if (!k_async_mode)
+                    UpdatePos(100 * Counter / TotalCount);
                 return (0); // Previously Erased
             }
         }
@@ -1183,10 +1520,21 @@ static int EraseFlash(DWORD nAdr, DWORD nMany)
         }
 
         // Erase Sector (if not already erased)
-        SetHex8(adr);
-        if (BlankCheck(adr, sz, FlashDev.valEmpty)) {
-            if (EraseSector(adr))
+        if (k_async_mode) {
+            // NOTE: the blank check is skipped in async mode, the sector is always erased.
+            if (k_async_cancel) {
                 return (1);
+            }
+            if (rddi::el_flash_erase_sector(rddi::k_rddi_handle, adr, sz)) {
+                return (1);
+            }
+            AsyncProgressPush(adr, sz);
+        } else {
+            SetHex8(adr);
+            if (BlankCheck(adr, sz, FlashDev.valEmpty)) {
+                if (EraseSector(adr))
+                    return (1);
+            }
         }
         ESecAddr = adr;
         ESecSize = sz;
@@ -1208,8 +1556,10 @@ static int EraseAll(void)
     int        alg;
     int        flg = 0;
 
-    InitProgress("Erase: ");
-    UpdatePos(0);
+    if (!k_async_mode) {
+        InitProgress("Erase: ");
+        UpdatePos(0);
+    }
 
     SelAlg  = -1;
     TimeOut = 0;
@@ -1269,26 +1619,32 @@ static int EraseAll(void)
     if (pF->many)
         flg |= 4;
 
-    StopProgress();
+    if (!k_async_mode)
+        StopProgress();
+    else
+        k_async_result_flags = flg;
 
     switch (flg) {
         case 0:
         case 1:
-            txtout("Erase skipped!");
+            if (!k_async_mode)
+                txtout("Erase skipped!");
             return (1);
         case 2:
-            txtout("Erase Done.");
+            if (!k_async_mode)
+                txtout("Erase Done.");
             break;
         case 3:
-            txtout("Partial Erase Done (areas with no algorithms skipped!)");
+            if (!k_async_mode)
+                txtout("Partial Erase Done (areas with no algorithms skipped!)");
             break;
         default:
-            txtout("Erase Failed!");
+            if (!k_async_mode)
+                txtout("Erase Failed!");
             return (1);
     }
     return (0);
 }
-
 
 /*
  *  Erase Full Flash Memory (all Chips)
@@ -1370,7 +1726,8 @@ static int WriteFlash(DWORD nAdr, DWORD nMany, BYTE *image)
     }
 
     while (nMany) {
-        SetHex8(nAdr);
+        if (!k_async_mode)
+            SetHex8(nAdr);
 
         //  PageAddr = nAdr & ~(PageSize - 1);
         PageAddr = FlashConf.Dev[SelAlg].Start + (((nAdr - FlashConf.Dev[SelAlg].Start) / PageSize) * PageSize);
@@ -1399,7 +1756,8 @@ static int WriteFlash(DWORD nAdr, DWORD nMany, BYTE *image)
         nAdr += n;
         nMany -= n;
         Counter += n;
-        UpdatePos(100 * Counter / TotalCount);
+        if (!k_async_mode)
+            UpdatePos(100 * Counter / TotalCount);
     }
 
     return (0);
@@ -1418,8 +1776,10 @@ static int WriteAll(void)
     int        alg;
     int        flg = 0;
 
-    InitProgress("Program: ");
-    UpdatePos(0);
+    if (!k_async_mode) {
+        InitProgress("Program: ");
+        UpdatePos(0);
+    }
 
     SelAlg  = -1;
     TimeOut = 0;
@@ -1486,27 +1846,32 @@ static int WriteAll(void)
     if (pF->many)
         flg |= 4;
 
-    StopProgress();
+    if (!k_async_mode)
+        StopProgress();
+    else
+        k_async_result_flags = flg;
 
     switch (flg) {
         case 0:
         case 1:
-            txtout("Programming skipped!");
+            if (!k_async_mode)
+                txtout("Programming skipped!");
             return (1);
         case 2:
-            txtout("Programming Done.");
+            if (!k_async_mode)
+                txtout("Programming Done.");
             break;
         case 3:
-            txtout("Partial Programming Done (areas with no algorithms skipped!)");
+            if (!k_async_mode)
+                txtout("Partial Programming Done (areas with no algorithms skipped!)");
             break;
         default:
-            txtout("Programming Failed!");
+            if (!k_async_mode)
+                txtout("Programming Failed!");
             return (1);
     }
     return (0);
 }
-
-
 
 /*
  *  Verify Flash Memory (which was Erased/Programed)
@@ -1789,7 +2154,7 @@ static void TargetDeadLoop(void)
     if (status)
         OutError(status);
 #else  // DBGCM_V8M
-    adr = (FlashAlg.BreakPoint & (~0x1)); // Mask out thumb bit used for LR writes
+    adr    = (FlashAlg.BreakPoint & (~0x1)); // Mask out thumb bit used for LR writes
     status = WriteARMMem(&adr, const_cast<BYTE *>(DeadLoop_ARM), sizeof(DeadLoop_ARM));
     if (status)
         OutError(status);
@@ -1812,6 +2177,10 @@ DWORD FlashLoad(void)
         return (0);
     }
 
+    bool vendor_ok = rddi::el_vendor_command_supported &&
+                     rddi::el_vendor_get_capability &&
+                     rddi::el_vendor_command_supported(rddi::k_rddi_handle) == 1;
+
 #if DBGCM_DBG_DESCRIPTION
     PDSCDebug_DebugContext = DBGCON_FLASH_ERASE;
 #endif // DBGCM_DBG_DESCRIPTION
@@ -1827,7 +2196,7 @@ DWORD FlashLoad(void)
         if (FlashConf.Opt & FLASH_ERASEALL) {
             status = EraseFull();
         } else {
-            status = EraseAll();
+            status = vendor_ok ? doAsyncWork(EL_VENDOR_CMD_FLASHOS_ERASE_SECTOR) : EraseAll();
         }
         if (status) {
             DSM_ResumeMonitor();
@@ -1846,7 +2215,7 @@ DWORD FlashLoad(void)
             if (EraseFull())
                 return (1);
         } else {
-            if (EraseAll())
+            if (vendor_ok ? doAsyncWork(EL_VENDOR_CMD_FLASHOS_ERASE_SECTOR) : EraseAll())
                 return (1);
         }
     }
@@ -1880,7 +2249,7 @@ DWORD FlashLoad(void)
             return (1);
         }
 
-        if (WriteAll()) {
+        if (vendor_ok ? doAsyncWork(EL_VENDOR_CMD_FLASHOS_PROGRAM_PAGE) : WriteAll()) {
             DSM_ResumeMonitor();
             return (1);
         }
@@ -1893,7 +2262,7 @@ DWORD FlashLoad(void)
     }
 #else  // DBGCM_DS_MONITOR
     if (FlashConf.Opt & FLASH_PROGRAM) {
-        if (WriteAll())
+        if (vendor_ok ? doAsyncWork(EL_VENDOR_CMD_FLASHOS_PROGRAM_PAGE) : WriteAll())
             return (1);
     }
 #endif // DBGCM_DS_MONITOR

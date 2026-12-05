@@ -1557,3 +1557,11 @@ void InitDebug()
 
     MemAccX_AP = FALSE;
 }
+
+// Invalidate the cached DP/AP selection state.
+void AP_Invalidate(void)
+{
+    AP_Sel         = 0x00000000;
+    AP_Bank        = 0x00;
+    k_last_ap_bank = 0xE0;
+}

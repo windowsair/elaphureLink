@@ -1094,6 +1094,11 @@ int SWD_ReadBlock(DWORD adr, BYTE *pB, DWORD nMany, BYTE attrib)
 
     assert(attrib == 0);
 
+    // 4byte for DAP_TransferBlock response header
+    // 4byte elaphurelink reserved
+    // 4byte reserved
+    constexpr int max_transfer_length = 1400 - 4 - 4 - 4;
+
     do {
         if (AP_Bank != 0) {
             status = SWD_WriteDP(DP_SELECT, AP_Sel | 0);
@@ -1114,9 +1119,12 @@ int SWD_ReadBlock(DWORD adr, BYTE *pB, DWORD nMany, BYTE attrib)
         if (status)
             break;
 
+        auto max_transfer_word = (std::min)(static_cast<DWORD>(max_transfer_length / 4), nMany >> 2);
+        nMany -= max_transfer_word << 2;
+
         // Multiple Read AP DRW
         status = rddi::DAP_RegReadRepeat(rddi::k_rddi_handle, 0,
-                                         nMany >> 2, DAP_AP_REG_DRW, (int *)pB);
+                                         max_transfer_word, DAP_AP_REG_DRW, (int *)pB);
         status = SWD_CheckStatus(status);
         if (status)
             break;
@@ -1124,7 +1132,11 @@ int SWD_ReadBlock(DWORD adr, BYTE *pB, DWORD nMany, BYTE attrib)
         status = SWD_StickyError();
         if (status)
             break;
-    } while (0);
+
+        // advance to the next chunk
+        adr += max_transfer_word << 2;
+        pB += max_transfer_word << 2;
+    } while (nMany >> 2);
 
 
     if (status == rddi::RDDI_DAP_ERROR_MEMORY) {

@@ -46,6 +46,18 @@ extern decltype(::CMSIS_DAP_Capabilities)       *CMSIS_DAP_Capabilities;
 extern decltype(::CMSIS_DAP_SWJ_Sequence)       *CMSIS_DAP_SWJ_Sequence;
 extern decltype(::CMSIS_DAP_SWJ_Pins)           *CMSIS_DAP_SWJ_Pins;
 
+// elaphureLink vendor command function pointers
+extern decltype(::el_vendor_command_supported) *el_vendor_command_supported;
+extern decltype(::el_vendor_get_capability)    *el_vendor_get_capability;
+extern decltype(::el_outstanding_configure)    *el_outstanding_configure;
+extern decltype(::el_vendor_scope_enter)       *el_vendor_scope_enter;
+extern decltype(::el_vendor_scope_exit)        *el_vendor_scope_exit;
+extern decltype(::el_wait_async_result)        *el_wait_async_result;
+extern decltype(::el_flash_syscall_exec)       *el_flash_syscall_exec;
+extern decltype(::el_flash_program_page)       *el_flash_program_page;
+extern decltype(::el_flash_erase_sector)       *el_flash_erase_sector;
+extern decltype(::el_flash_algorithm_load)     *el_flash_algorithm_load;
+
 enum {
     RDDI_DAP_ERROR          = 0x2000, // RDDI-DAP Error
     RDDI_DAP_ERROR_NO_DLL   = 0x2001, // CMSIS_DAP.DLL missing
