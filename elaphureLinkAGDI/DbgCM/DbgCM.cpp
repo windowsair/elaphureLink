@@ -125,6 +125,11 @@ CDbgCMApp theApp;
             return FALSE;                                                 \
     } while (0)
 
+#define RDDILL_GetProcAddressOptional(func)                               \
+    do {                                                                  \
+        rddi::func = (decltype(rddi::func))GetProcAddress(handle, #func); \
+    } while (0)
+
 inline BOOL LoadRddiDllFunction()
 {
     auto handle = LoadLibrary("elaphureRddi.dll");
@@ -153,6 +158,17 @@ inline BOOL LoadRddiDllFunction()
     RDDILL_GetProcAddress(CMSIS_DAP_Commands);
     RDDILL_GetProcAddress(CMSIS_DAP_SWJ_Sequence);
     RDDILL_GetProcAddress(CMSIS_DAP_SWJ_Pins);
+
+    RDDILL_GetProcAddressOptional(el_vendor_command_supported);
+    RDDILL_GetProcAddressOptional(el_vendor_get_capability);
+    RDDILL_GetProcAddressOptional(el_wait_async_result);
+    RDDILL_GetProcAddressOptional(el_outstanding_configure);
+    RDDILL_GetProcAddressOptional(el_vendor_scope_enter);
+    RDDILL_GetProcAddressOptional(el_vendor_scope_exit);
+    RDDILL_GetProcAddressOptional(el_flash_syscall_exec);
+    RDDILL_GetProcAddressOptional(el_flash_program_page);
+    RDDILL_GetProcAddressOptional(el_flash_erase_sector);
+    RDDILL_GetProcAddressOptional(el_flash_algorithm_load);
 
     return TRUE;
 }

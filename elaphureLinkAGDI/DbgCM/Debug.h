@@ -1032,6 +1032,7 @@ extern int   ROM_Table(DWORD ptr);                                              
 extern BYTE  OverlapSCSv8M(DWORD adr, DWORD many);                                   // Address in v8-M SCS Register Range
 extern int   AP_ReadID(void);                                                        // Read and evaluate selected Access Port ID
 extern DWORD AP_CurrentRWPage(void);                                                 // Get current auto-address increment size
+extern void  AP_Invalidate(void);                                                    // Invalidate the cached DP/AP selection state
 extern int   AP_CurrentCtx(AP_CONTEXT **apCtx);                                      // Get Current AP Context
 extern int   AP_CpuCtx(AP_CONTEXT **apCtx);                                          // Get AP Context for debugged CPU
 extern int   AP_Switch(AP_CONTEXT **apCtx);                                          // Switch to currently selected AP and get its context
