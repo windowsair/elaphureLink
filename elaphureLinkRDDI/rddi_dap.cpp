@@ -9,6 +9,7 @@
 #include "pch.h"
 
 #include <cassert>
+#include <atomic>
 #include <iostream>
 #include <string>
 #include <map>
@@ -1166,4 +1167,354 @@ RDDI_FUNC int CMSIS_DAP_ConfigureDebugger()
     //EL_TODO
     //__debugbreak();
     return 8204;
+}
+
+/* elaphureLink vendor command support */
+static inline uint16_t el_htons(uint16_t netshort)
+{
+    return ((netshort >> 8) & 0xff) | ((netshort << 8) & 0xff00);
+}
+
+static constexpr DWORD kElVendorControlTimeoutMs = 2000;
+
+static void el_vendor_update_outstanding_window(ElaphureLinkRDDIContext *ctx,
+                                                const uint8_t           *res,
+                                                int32_t                  length)
+{
+    // skip pending response
+    if (length < 2 || res[1] == EL_VENDOR_STATUS_PENDING)
+        return;
+
+    if (ctx->vendor_outstanding() > 0)
+        ctx->vendor_outstanding()--;
+
+    if (res[1] == EL_VENDOR_STATUS_FAILED &&
+        get_vendor_outstanding_window(ctx->ipc()) > EL_VENDOR_OUTSTANDING_DEFAULT_WINDOW) {
+        ctx->vendor_failed() = true;
+    }
+}
+
+/**
+ * @brief Submit one vendor command to the async command buffer
+ *
+ */
+static int el_async_command_submit(ElaphureLinkRDDIContext *ctx, const uint8_t *data, int length)
+{
+    if (length <= 0 || (size_t)length > EL_ASYNC_BUFFER_DATA_SIZE)
+        return RDDI_INTERNAL_ERROR;
+
+    if (ctx->vendor_failed())
+        return RDDI_FAILED;
+
+    uint32_t                     idx;
+    struct async_memory_context *mem_ctx;
+
+    auto res = get_next_async_buffer(ctx->ipc(), COMMAND_PRODUCER, &idx, &mem_ctx, INFINITE);
+    if (res != ASYNC_BUFFER_OK)
+        return RDDI_INTERNAL_ERROR;
+
+    mem_ctx->length = length;
+    memcpy(mem_ctx->data, data, length);
+
+    ctx->vendor_outstanding()++;
+    set_async_buffer_status(ctx->ipc(), COMMAND_PRODUCER, BUFFER_IN_USE, idx);
+
+    return RDDI_SUCCESS;
+}
+
+static inline int el_check_vendor_command_handle(const RDDIHandle handle)
+{
+    ElaphureLinkRDDIContext *ctx = to_rddi_ctx(handle);
+
+    if (ctx == nullptr)
+        return RDDI_INVHANDLE;
+
+    if (!ctx->async_ipc_available())
+        return RDDI_INTERNAL_ERROR;
+
+    return RDDI_SUCCESS;
+}
+
+RDDI_FUNC int el_vendor_command_supported(const RDDIHandle handle)
+{
+    ElaphureLinkRDDIContext *ctx = to_rddi_ctx(handle);
+
+    if (ctx == nullptr)
+        return RDDI_INVHANDLE;
+
+    if (!ctx->async_ipc_available())
+        return 0;
+
+    if (!ctx->get_mem()->info_page.enable_vendor_command)
+        return 0;
+
+    return 1;
+}
+
+RDDI_FUNC int el_vendor_get_capability(const RDDIHandle handle, uint32_t *command_mask)
+{
+    ElaphureLinkRDDIContext *ctx = to_rddi_ctx(handle);
+
+    int ret = el_check_vendor_command_handle(handle);
+    if (ret != RDDI_SUCCESS)
+        return ret;
+
+    if (!is_in_vendor_scope(ctx->ipc()) || !command_mask)
+        return RDDI_BADARG;
+
+    const std::array<uint8_t, 5> req = {
+        EL_VENDOR_COMMAND_PREFIX,
+        EL_VENDOR_CMD_CAPABILITY,
+        0x00,
+        0x01,
+        0x00, // query capabilities of all commands
+    };
+
+    ret = el_async_command_submit(ctx, req.data(), (int)req.size());
+    if (ret != RDDI_SUCCESS)
+        return ret;
+
+    uint32_t                     idx;
+    struct async_memory_context *mem_ctx;
+
+    ret = get_next_async_buffer(ctx->ipc(), RESPONSE_CONSUMER,
+                                     &idx, &mem_ctx, kElVendorControlTimeoutMs);
+    if (ret != ASYNC_BUFFER_OK) {
+        return RDDI_TIMEOUT;
+    }
+
+    const uint8_t *res         = mem_ctx->data;
+    const int32_t  length      = mem_ctx->length;
+    const uint16_t payload_len = length >= EL_VENDOR_COMMAND_HEADER_SIZE
+                                     ? ((uint16_t)res[2] << 8) | res[3]
+                                     : 0;
+
+   const bool valid = (length == EL_VENDOR_COMMAND_HEADER_SIZE + payload_len) &&
+                      payload_len >= 2 &&
+                      res[0] == EL_VENDOR_COMMAND_PREFIX &&
+                      res[1] == EL_VENDOR_STATUS_OK &&
+                      res[4] == 0x00;
+
+    if (valid) {
+        uint32_t mask = 0;
+        for (unsigned int command_type = 0; command_type < 32; command_type++) {
+            const unsigned int byte_index = EL_VENDOR_CAPABILITY_BYTE_INDEX(command_type);
+            if (1 + byte_index >= payload_len)
+                break;
+
+            if (res[5 + byte_index] & EL_VENDOR_CAPABILITY_BIT_MASK(command_type))
+                mask |= 1UL << command_type;
+        }
+        *command_mask = mask;
+    }
+
+    el_vendor_update_outstanding_window(ctx, res, length);
+    set_async_buffer_status(ctx->ipc(), RESPONSE_CONSUMER, BUFFER_IDLE, idx);
+    return valid ? RDDI_SUCCESS : RDDI_INTERNAL_ERROR;
+}
+
+RDDI_FUNC int el_wait_async_result(const RDDIHandle handle, char *buffer,
+                                   int max_length, int *res_len, unsigned int timeout_ms)
+{
+    ElaphureLinkRDDIContext *ctx = to_rddi_ctx(handle);
+
+    int ret = el_check_vendor_command_handle(handle);
+    if (ret != RDDI_SUCCESS) {
+        return ret;
+    }
+
+    uint32_t                     idx;
+    struct async_memory_context *mem_ctx;
+
+    auto res = get_next_async_buffer(ctx->ipc(), RESPONSE_CONSUMER, &idx, &mem_ctx, timeout_ms);
+    switch (res) {
+        case ASYNC_BUFFER_OK:
+            break;
+        case ASYNC_BUFFER_TIMEOUT:
+            return RDDI_TIMEOUT;
+        case ASYNC_BUFFER_CLOSED:
+        default:
+            return RDDI_INTERNAL_ERROR;
+    }
+
+    *res_len = min(max_length, mem_ctx->length);
+    memcpy(buffer, mem_ctx->data, *res_len);
+
+    el_vendor_update_outstanding_window(ctx, mem_ctx->data, mem_ctx->length);
+    set_async_buffer_status(ctx->ipc(), RESPONSE_CONSUMER, BUFFER_IDLE, idx);
+
+    return RDDI_SUCCESS;
+}
+
+static int el_vendor_control_transaction(ElaphureLinkRDDIContext *ctx, uint8_t command_type,
+                                         DWORD timeout_ms)
+{
+    const std::array<uint8_t, 4> req = {
+        EL_VENDOR_COMMAND_PREFIX,
+        command_type,
+        0x00,
+        0x00,
+    };
+
+    ResetEvent(ctx->ipc().consumer_event);
+    ctx->get_mem()->consumer_page.command_response = 0xFFFFFFFF;
+    ctx->get_mem()->consumer_page.data_len         = 0;
+
+    ctx->get_mem()->producer_page.command_count = 0; // Force to use sync page
+    ctx->get_mem()->producer_page.data_len      = static_cast<uint32_t>(req.size());
+    memcpy(ctx->get_mem()->producer_page.data, req.data(), req.size());
+
+    set_vendor_control_request(ctx->ipc(), command_type);
+
+    if (WaitForSingleObject(ctx->ipc().consumer_event, timeout_ms) != WAIT_OBJECT_0)
+        return RDDI_TIMEOUT;
+
+    const uint32_t res_len = ctx->get_mem()->consumer_page.data_len;
+    if (res_len < EL_VENDOR_COMMAND_HEADER_SIZE || res_len > EL_ASYNC_BUFFER_DATA_SIZE)
+        return RDDI_INTERNAL_ERROR;
+
+    const uint8_t *res = ctx->get_mem()->consumer_page.data;
+    if (res[0] != EL_VENDOR_COMMAND_PREFIX || res[1] != EL_VENDOR_STATUS_OK)
+        return RDDI_INTERNAL_ERROR;
+
+    return RDDI_SUCCESS;
+}
+
+RDDI_FUNC int el_outstanding_configure(const RDDIHandle handle, uint16_t requested_window,
+                                       uint16_t *current_window, uint16_t *max_window)
+{
+    ElaphureLinkRDDIContext *ctx = to_rddi_ctx(handle);
+
+    int ret = el_check_vendor_command_handle(handle);
+    if (ret != RDDI_SUCCESS)
+        return ret;
+    if (!is_in_vendor_scope(ctx->ipc()))
+        return RDDI_INTERNAL_ERROR;
+
+    if (requested_window > EL_VENDOR_HOST_MAX_OUTSTANDING)
+        requested_window = EL_VENDOR_HOST_MAX_OUTSTANDING;
+
+    std::array<uint8_t, 4 + sizeof(requested_window)> req = {
+        EL_VENDOR_COMMAND_PREFIX,
+        EL_VENDOR_CMD_OUTSTANDING_CONFIGURE,
+        0x00,
+        0x02,
+    };
+    memcpy(&req[4], &requested_window, sizeof(requested_window));
+
+    ret = el_async_command_submit(ctx, req.data(), (int)req.size());
+    if (ret != RDDI_SUCCESS)
+        return ret;
+
+    // use loop to skip pending response
+    for (;;) {
+        uint32_t                     idx;
+        struct async_memory_context *mem_ctx;
+
+        auto res = get_next_async_buffer(ctx->ipc(), RESPONSE_CONSUMER, &idx, &mem_ctx,
+                                         kElVendorControlTimeoutMs);
+        if (res != ASYNC_BUFFER_OK)
+            return RDDI_TIMEOUT;
+
+        el_vendor_update_outstanding_window(ctx, mem_ctx->data, mem_ctx->length);
+
+        if (mem_ctx->length == EL_VENDOR_COMMAND_HEADER_SIZE + 1 + 4 &&
+            mem_ctx->data[0] == EL_VENDOR_COMMAND_PREFIX &&
+            mem_ctx->data[1] == EL_VENDOR_STATUS_OK &&
+            mem_ctx->data[2] == 0x00 &&
+            mem_ctx->data[3] == 0x05 &&
+            mem_ctx->data[4] == EL_VENDOR_CMD_OUTSTANDING_CONFIGURE) {
+            const uint16_t current = (uint16_t)mem_ctx->data[5] | ((uint16_t)mem_ctx->data[6] << 8);
+            const uint16_t maximum = (uint16_t)mem_ctx->data[7] | ((uint16_t)mem_ctx->data[8] << 8);
+
+            if (current < EL_VENDOR_OUTSTANDING_DEFAULT_WINDOW ||
+                maximum < EL_VENDOR_OUTSTANDING_DEFAULT_WINDOW ||
+                current > maximum) {
+                set_async_buffer_status(ctx->ipc(), RESPONSE_CONSUMER, BUFFER_IDLE, idx);
+                return RDDI_INTERNAL_ERROR;
+            }
+
+            if (current_window)
+                *current_window = current;
+            if (max_window)
+                *max_window = maximum;
+
+            set_vendor_outstanding_window(ctx->ipc(), current);
+            set_async_buffer_status(ctx->ipc(), RESPONSE_CONSUMER, BUFFER_IDLE, idx);
+            return RDDI_SUCCESS;
+        }
+
+        if (mem_ctx->data[1] == EL_VENDOR_STATUS_PENDING) {
+            set_async_buffer_status(ctx->ipc(), RESPONSE_CONSUMER, BUFFER_IDLE, idx);
+            continue;
+        }
+
+        const bool command_failed = mem_ctx->length >= EL_VENDOR_COMMAND_HEADER_SIZE + 1 &&
+                                    mem_ctx->data[0] == EL_VENDOR_COMMAND_PREFIX &&
+                                    mem_ctx->data[1] == EL_VENDOR_STATUS_FAILED &&
+                                    mem_ctx->data[4] == EL_VENDOR_CMD_OUTSTANDING_CONFIGURE;
+        set_async_buffer_status(ctx->ipc(), RESPONSE_CONSUMER, BUFFER_IDLE, idx);
+        return command_failed ? RDDI_FAILED : RDDI_INTERNAL_ERROR;
+    }
+}
+
+RDDI_FUNC int el_vendor_scope_enter(const RDDIHandle handle)
+{
+    ElaphureLinkRDDIContext *ctx = to_rddi_ctx(handle);
+
+    int ret = el_check_vendor_command_handle(handle);
+    if (ret != RDDI_SUCCESS)
+        return ret;
+
+    if (is_in_vendor_scope(ctx->ipc()))
+        return RDDI_INTERNAL_ERROR;
+
+    ret = el_vendor_control_transaction(ctx, EL_VENDOR_CMD_VENDOR_SCOPE_ENTER,
+                                        kElVendorControlTimeoutMs);
+    if (ret != RDDI_SUCCESS)
+        return ret;
+
+    async_buffer_init(ctx->ipc());
+    ctx->vendor_outstanding() = 0;
+    ctx->vendor_failed()      = false;
+    set_vendor_outstanding_window(ctx->ipc(), EL_VENDOR_OUTSTANDING_DEFAULT_WINDOW);
+    set_vendor_scope_status(ctx->ipc(), true);
+    async_client_connect(ctx->ipc());
+
+    return RDDI_SUCCESS;
+}
+
+RDDI_FUNC int el_vendor_scope_exit(const RDDIHandle handle)
+{
+    ElaphureLinkRDDIContext *ctx = to_rddi_ctx(handle);
+
+    int ret = el_check_vendor_command_handle(handle);
+    if (ret != RDDI_SUCCESS)
+        return ret;
+
+    // Retire every submitted command before requesting scope exit.
+    ret = RDDI_SUCCESS;
+    while (is_in_vendor_scope(ctx->ipc()) && ctx->vendor_outstanding() > 0) {
+        uint32_t                     idx;
+        struct async_memory_context *mem_ctx;
+
+        auto res = get_next_async_buffer(ctx->ipc(), RESPONSE_CONSUMER, &idx, &mem_ctx, INFINITE);
+        if (res != ASYNC_BUFFER_OK) {
+            ret = RDDI_INTERNAL_ERROR;
+            break;
+        }
+
+        el_vendor_update_outstanding_window(ctx, mem_ctx->data, mem_ctx->length);
+        set_async_buffer_status(ctx->ipc(), RESPONSE_CONSUMER, BUFFER_IDLE, idx);
+    }
+
+    if (ret == RDDI_SUCCESS && is_in_vendor_scope(ctx->ipc())) {
+        ret = el_vendor_control_transaction(ctx, EL_VENDOR_CMD_VENDOR_SCOPE_EXIT, INFINITE);
+    }
+
+    ctx->vendor_failed()      = false;
+    ctx->vendor_outstanding() = 0;
+    set_vendor_outstanding_window(ctx->ipc(), EL_VENDOR_OUTSTANDING_DEFAULT_WINDOW);
+    set_vendor_scope_status(ctx->ipc(), false);
+    return ret;
 }

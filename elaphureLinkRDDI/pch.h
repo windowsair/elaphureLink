@@ -14,6 +14,7 @@
 
 #include "../common/ipc_common.hpp"
 #include "../common/dap.hpp"
+#include "../common/el_command.h"
 
 #define EL_SHOW_WARNING_MSG_BOX(msg, title) MessageBox(NULL, const_cast<LPCSTR>(msg), const_cast<LPCSTR>(title), MB_ICONWARNING | MB_SYSTEMMODAL)
 

@@ -1,4 +1,4 @@
-﻿#include "pch.h"
+#include "pch.h"
 #include "ElaphureLinkRDDIContext.h"
 
 #include "../common/git_info.hpp"
@@ -43,6 +43,38 @@ BOOL APIENTRY DllMain(HMODULE hModule,
     return TRUE;
 }
 
+inline bool el_open_async_events()
+{
+    struct async_event_context ctx = { 0 };
+
+    ctx.command_producer_event  = OpenEvent(EVENT_ALL_ACCESS, FALSE, EL_EVENT_ASYNC_COMMAND_PRODUCER_NAME);
+    ctx.command_consumer_event  = OpenEvent(EVENT_ALL_ACCESS, FALSE, EL_EVENT_ASYNC_COMMAND_CONSUMER_NAME);
+    ctx.response_producer_event = OpenEvent(EVENT_ALL_ACCESS, FALSE, EL_EVENT_ASYNC_RESPONSE_PRODUCER_NAME);
+    ctx.response_consumer_event = OpenEvent(EVENT_ALL_ACCESS, FALSE, EL_EVENT_ASYNC_RESPONSE_CONSUMER_NAME);
+    ctx.connect_closed_event    = OpenEvent(EVENT_ALL_ACCESS, FALSE, EL_EVENT_ASYNC_CONNECT_CLOSED_NAME);
+
+    if (!ctx.command_producer_event ||
+        !ctx.command_consumer_event ||
+        !ctx.response_producer_event ||
+        !ctx.response_consumer_event ||
+        !ctx.connect_closed_event) {
+        // The proxy does not provide the async IPC channel.
+        if (ctx.command_producer_event)
+            CloseHandle(ctx.command_producer_event);
+        if (ctx.command_consumer_event)
+            CloseHandle(ctx.command_consumer_event);
+        if (ctx.response_producer_event)
+            CloseHandle(ctx.response_producer_event);
+        if (ctx.response_consumer_event)
+            CloseHandle(ctx.response_consumer_event);
+        if (ctx.connect_closed_event)
+            CloseHandle(ctx.connect_closed_event);
+        return false;
+    }
+
+    kContext.ipc().async_events = ctx;
+    return true;
+}
 
 inline int el_rddi_init()
 {
@@ -85,7 +117,24 @@ inline int el_rddi_init()
         return FALSE;
     }
 
+    kContext.set_async_ipc_available(el_open_async_events());
+
     return TRUE;
+}
+
+inline void close_async_events()
+{
+    if (kContext.ipc().async_events.command_producer_event)
+        CloseHandle(kContext.ipc().async_events.command_producer_event);
+    if (kContext.ipc().async_events.command_consumer_event)
+        CloseHandle(kContext.ipc().async_events.command_consumer_event);
+    if (kContext.ipc().async_events.response_producer_event)
+        CloseHandle(kContext.ipc().async_events.response_producer_event);
+    if (kContext.ipc().async_events.response_consumer_event)
+        CloseHandle(kContext.ipc().async_events.response_consumer_event);
+    if (kContext.ipc().async_events.connect_closed_event)
+        CloseHandle(kContext.ipc().async_events.connect_closed_event);
+    kContext.ipc().async_events = { 0 };
 }
 
 void el_rddi_deinit()
@@ -95,4 +144,5 @@ void el_rddi_deinit()
     if (kContext.get_mem() != nullptr)
         UnmapViewOfFile(kContext.get_mem());
     CloseHandle(kContext.get_mem_handle());
+    close_async_events();
 }

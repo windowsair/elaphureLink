@@ -99,9 +99,46 @@ PROXY_DLL_FUNCTION int el_proxy_init()
                                    FALSE,
                                    EL_EVENT_CONSUMER_NAME);
 
+
+    el_proxy_ipc().async_events.command_producer_event
+        = CreateEvent(NULL,
+                      FALSE, // auto reset
+                      FALSE,
+                      EL_EVENT_ASYNC_COMMAND_PRODUCER_NAME);
+
+    el_proxy_ipc().async_events.command_consumer_event
+        = CreateEvent(NULL,
+                      FALSE, // auto reset
+                      FALSE,
+                      EL_EVENT_ASYNC_COMMAND_CONSUMER_NAME);
+
+    el_proxy_ipc().async_events.response_producer_event
+        = CreateEvent(NULL,
+                      FALSE, // auto reset
+                      FALSE,
+                      EL_EVENT_ASYNC_RESPONSE_PRODUCER_NAME);
+
+    el_proxy_ipc().async_events.response_consumer_event
+        = CreateEvent(NULL,
+                      FALSE, // auto reset
+                      FALSE,
+                      EL_EVENT_ASYNC_RESPONSE_CONSUMER_NAME);
+
+    el_proxy_ipc().async_events.connect_closed_event
+        = CreateEvent(NULL,
+                      TRUE, // manual reset !
+                      FALSE,
+                      EL_EVENT_ASYNC_CONNECT_CLOSED_NAME);
+
+
     if (nullptr == el_proxy_ipc().producer_event || nullptr == el_proxy_ipc().consumer_event
         || INVALID_HANDLE_VALUE == el_proxy_ipc().producer_event
-        || INVALID_HANDLE_VALUE == el_proxy_ipc().consumer_event) {
+        || INVALID_HANDLE_VALUE == el_proxy_ipc().consumer_event
+        || INVALID_HANDLE_VALUE == el_proxy_ipc().async_events.command_producer_event
+        || INVALID_HANDLE_VALUE == el_proxy_ipc().async_events.command_consumer_event
+        || INVALID_HANDLE_VALUE == el_proxy_ipc().async_events.response_producer_event
+        || INVALID_HANDLE_VALUE == el_proxy_ipc().async_events.response_consumer_event
+        || INVALID_HANDLE_VALUE == el_proxy_ipc().async_events.connect_closed_event) {
         return -1;
     }
 
@@ -128,6 +165,11 @@ inline void el_proxy_deinit()
 {
     CloseHandle(el_proxy_ipc().producer_event);
     CloseHandle(el_proxy_ipc().consumer_event);
+    CloseHandle(el_proxy_ipc().async_events.command_producer_event);
+    CloseHandle(el_proxy_ipc().async_events.command_consumer_event);
+    CloseHandle(el_proxy_ipc().async_events.response_producer_event);
+    CloseHandle(el_proxy_ipc().async_events.response_consumer_event);
+    CloseHandle(el_proxy_ipc().async_events.connect_closed_event);
     if (el_proxy_ipc().shared_memory != nullptr)
         UnmapViewOfFile(el_proxy_ipc().shared_memory);
     CloseHandle(el_proxy_shared_memory_handle());

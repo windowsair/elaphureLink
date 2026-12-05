@@ -106,6 +106,7 @@
 
 // RDDI.h defines the dll exports etc.
 #include "rddi.h"
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -595,5 +596,27 @@ RDDI_FUNC int DAP_DefineSequence(const RDDIHandle handle, const int seqID, void 
  */
 RDDI_FUNC int DAP_RunSequence(const RDDIHandle handle, const int seqID, void *seqInData, void *seqOutData);
 
+/**
+ * elaphureLink vendor command extension.
+ *
+ * These functions are only available when el_vendor_command_supported()
+ * reports support, otherwise they fail with RDDI_INTERNAL_ERROR.
+ */
+
+/**
+ * Check whether elaphureLink vendor commands can be used.
+ *
+ * @param[in] handle : opaque pointer - obtained from DAP_Open call
+ *
+ * @return 1 if vendor commands are supported, 0 if not, other values on error
+ */
+RDDI_FUNC int el_vendor_command_supported(const RDDIHandle handle);
+RDDI_FUNC int el_vendor_get_capability(const RDDIHandle handle, uint32_t *command_mask);
+RDDI_FUNC int el_wait_async_result(const RDDIHandle handle, char *buffer,
+                                   int max_length, int *res_len, unsigned int timeout_ms);
+RDDI_FUNC int el_outstanding_configure(const RDDIHandle handle, uint16_t requested_window,
+                                       uint16_t *current_window, uint16_t *max_window);
+RDDI_FUNC int el_vendor_scope_enter(const RDDIHandle handle);
+RDDI_FUNC int el_vendor_scope_exit(const RDDIHandle handle);
 
 #endif
